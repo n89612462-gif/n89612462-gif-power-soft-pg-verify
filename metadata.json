@@ -1,0 +1,10 @@
+{
+  "name": "Remix POWER SOFT — Enterprise ERP, POS \u0026 Accounting",
+  "description": "Commercial ERP, Point of Sale, Inventory, and Double-Entry Accounting platform with Arabic RTL / English LTR support and offline-first synchronization.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
