@@ -3,9 +3,10 @@ import type { Language, Product } from '../shared/types.ts';
 import type { WorkspaceBootstrap } from '../lib/api.ts';
 import { api } from '../lib/api.ts';
 import { t } from '../lib/i18n.ts';
-import { d } from '../shared/accounting.ts';
+import { d, resolveScannedProductFields } from '../shared/accounting.ts';
 import { BarcodeSvg, formatMoney, pickName } from './Formatters.tsx';
-import { ArrowLeftRight, Barcode, Building, Plus, Printer, Search, Upload, X } from 'lucide-react';
+import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
+import { ArrowLeftRight, Barcode, Building, Camera, CheckCircle2, Plus, Printer, Search, Upload, X } from 'lucide-react';
 
 interface InventoryViewProps {
   lang: Language;
@@ -32,6 +33,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ lang, workspace, o
   const [taxRate, setTaxRate] = useState(workspace.company.default_tax_rate);
   const [openingQty, setOpeningQty] = useState('20');
   const [minStock, setMinStock] = useState('5');
+  const [productScannerOpen, setProductScannerOpen] = useState(false);
+  const [scannedBarcodeNote, setScannedBarcodeNote] = useState<string | null>(null);
 
   // Stock Move / Transfer modal state
   const [moveOpen, setMoveOpen] = useState(false);
@@ -99,6 +102,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ lang, workspace, o
         min_stock: minStock,
       });
       await onRefreshWorkspace();
+      setProductScannerOpen(false);
+      setScannedBarcodeNote(null);
       setAddOpen(false);
       setSku('');
       setBarcode('');
@@ -111,6 +116,31 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ lang, workspace, o
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to create product' });
     }
+  };
+
+  const handleCloseAddProduct = () => {
+    setProductScannerOpen(false);
+    setScannedBarcodeNote(null);
+    setAddOpen(false);
+  };
+
+  const handleCapturedProductBarcode = (code: string) => {
+    const resolved = resolveScannedProductFields(code, sku);
+    if (!resolved.barcode) return;
+    setBarcode(resolved.barcode);
+    if (resolved.autoFilledSku) {
+      setSku(resolved.sku);
+    }
+    setScannedBarcodeNote(
+      resolved.autoFilledSku
+        ? lang === 'ar'
+          ? `تم التقاط الباركود وتعبئة الحقلين (${resolved.barcode})`
+          : `Captured barcode & filled SKU (${resolved.barcode})`
+        : lang === 'ar'
+          ? `تم التقاط الباركود (${resolved.barcode})`
+          : `Captured barcode (${resolved.barcode})`
+    );
+    setProductScannerOpen(false);
   };
 
   const handleStockMove = async (e: React.FormEvent) => {
@@ -358,30 +388,59 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ lang, workspace, o
 
       {/* Add Product Modal */}
       {addOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label={copy.inventory.addProduct}>
           <form onSubmit={handleCreateProduct} className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-5 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h3 className="text-sm font-bold text-slate-900">{copy.inventory.addProduct}</h3>
-              <button type="button" onClick={() => setAddOpen(false)} className="p-1 text-slate-500">
+              <button type="button" onClick={handleCloseAddProduct} aria-label={copy.pos.close} className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.sku}</label>
-                <input required value={sku} onChange={(e) => setSku(e.target.value)} data-testid="prod-sku-input" placeholder="PR-500" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
+                <label htmlFor="prod-sku-input" className="block font-semibold text-slate-700 mb-1">{copy.inventory.sku}</label>
+                <input id="prod-sku-input" required value={sku} onChange={(e) => setSku(e.target.value)} data-testid="prod-sku-input" placeholder="PR-500" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.barcode}</label>
-                <input value={barcode} onChange={(e) => setBarcode(e.target.value)} data-testid="prod-barcode-input" placeholder="6291001009999" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
+                <label htmlFor="prod-barcode-input" className="block font-semibold text-slate-700 mb-1">{copy.inventory.barcode}</label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="prod-barcode-input"
+                    value={barcode}
+                    onChange={(e) => {
+                      setBarcode(e.target.value);
+                      if (scannedBarcodeNote) setScannedBarcodeNote(null);
+                    }}
+                    data-testid="prod-barcode-input"
+                    placeholder="6291001009999"
+                    className="flex-1 min-w-0 h-9 px-3 border border-slate-300 rounded-lg font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setProductScannerOpen(true)}
+                    data-testid="prod-scan-barcode-btn"
+                    aria-label={lang === 'ar' ? 'مسح الباركود بالكاميرا' : 'Scan Barcode with Camera'}
+                    title={lang === 'ar' ? 'مسح الباركود بالكاميرا' : 'Scan Barcode with Camera'}
+                    className="h-9 px-2.5 inline-flex items-center gap-1.5 rounded-lg bg-teal-50 border border-teal-300 text-teal-800 font-semibold hover:bg-teal-100 cursor-pointer shrink-0 whitespace-nowrap"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>{lang === 'ar' ? 'مسح' : 'Scan'}</span>
+                  </button>
+                </div>
+                {scannedBarcodeNote && (
+                  <p data-testid="prod-barcode-scanned-note" className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    <span>{scannedBarcodeNote}</span>
+                  </p>
+                )}
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.nameAr}</label>
-                <input required value={nameAr} onChange={(e) => setNameAr(e.target.value)} data-testid="prod-name-ar-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg" />
+                <label htmlFor="prod-name-ar-input" className="block font-semibold text-slate-700 mb-1">{copy.inventory.nameAr}</label>
+                <input id="prod-name-ar-input" required value={nameAr} onChange={(e) => setNameAr(e.target.value)} data-testid="prod-name-ar-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg" />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.nameEn}</label>
-                <input value={nameEn} onChange={(e) => setNameEn(e.target.value)} data-testid="prod-name-en-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg" />
+                <label htmlFor="prod-name-en-input" className="block font-semibold text-slate-700 mb-1">{copy.inventory.nameEn}</label>
+                <input id="prod-name-en-input" value={nameEn} onChange={(e) => setNameEn(e.target.value)} data-testid="prod-name-en-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg" />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.category}</label>
@@ -392,16 +451,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ lang, workspace, o
                 <input type="number" step="0.01" value={taxRate} onChange={(e) => setTaxRate(e.target.value)} className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.costPrice} ({baseCur})</label>
-                <input required type="number" step="0.01" value={costPrice} onChange={(e) => setCostPrice(e.target.value)} data-testid="prod-cost-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
+                <label htmlFor="prod-cost-input" className="block font-semibold text-slate-700 mb-1">{copy.inventory.costPrice} ({baseCur})</label>
+                <input id="prod-cost-input" required type="number" step="0.01" value={costPrice} onChange={(e) => setCostPrice(e.target.value)} data-testid="prod-cost-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.salePrice} ({baseCur})</label>
-                <input required type="number" step="0.01" value={salePrice} onChange={(e) => setSalePrice(e.target.value)} data-testid="prod-sale-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
+                <label htmlFor="prod-sale-input" className="block font-semibold text-slate-700 mb-1">{copy.inventory.salePrice} ({baseCur})</label>
+                <input id="prod-sale-input" required type="number" step="0.01" value={salePrice} onChange={(e) => setSalePrice(e.target.value)} data-testid="prod-sale-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.openingQty}</label>
-                <input type="number" step="0.01" value={openingQty} onChange={(e) => setOpeningQty(e.target.value)} data-testid="prod-qty-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
+                <label htmlFor="prod-qty-input" className="block font-semibold text-slate-700 mb-1">{copy.inventory.openingQty}</label>
+                <input id="prod-qty-input" type="number" step="0.01" value={openingQty} onChange={(e) => setOpeningQty(e.target.value)} data-testid="prod-qty-input" className="w-full h-9 px-3 border border-slate-300 rounded-lg font-mono" />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">{copy.inventory.lowStock}</label>
@@ -409,7 +468,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ lang, workspace, o
               </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setAddOpen(false)} className="px-3 py-2 text-xs font-medium border border-slate-300 rounded-lg">
+              <button type="button" onClick={handleCloseAddProduct} className="px-3 py-2 text-xs font-medium border border-slate-300 rounded-lg cursor-pointer">
                 {copy.pos.close}
               </button>
               <button type="submit" data-testid="save-product-btn" className="px-4 py-2 text-xs font-semibold bg-teal-700 text-white rounded-lg hover:bg-teal-800 cursor-pointer">
@@ -419,6 +478,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ lang, workspace, o
           </form>
         </div>
       )}
+
+      {/* JIT Camera Barcode Scanner for New Product */}
+      <BarcodeScannerModal
+        open={addOpen && productScannerOpen}
+        lang={lang}
+        mode="CAPTURE"
+        requirePermissionPrompt
+        onCapturedCode={handleCapturedProductBarcode}
+        onClose={() => setProductScannerOpen(false)}
+      />
 
       {/* Stock Adjustment / Transfer Modal */}
       {moveOpen && (

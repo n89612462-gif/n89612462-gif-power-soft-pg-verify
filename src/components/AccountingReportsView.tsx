@@ -187,9 +187,19 @@ export const AccountingReportsView: React.FC<AccountingReportsViewProps> = ({
         <div className="space-y-3">
           {workspace.journals.map((je) => {
             const open = expandedId === je.id;
+            const isReturnJe = je.source_type === 'SALES_RETURN' || je.source_type === 'PURCHASE_RETURN';
             return (
-              <div key={je.id} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/70">
+              <div
+                key={je.id}
+                className={`bg-white border rounded-xl overflow-hidden ${
+                  isReturnJe ? 'border-rose-300' : 'border-slate-200'
+                }`}
+              >
+                <div
+                  className={`px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                    isReturnJe ? 'bg-rose-50/70' : 'bg-slate-50/70'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => setExpandedId(open ? null : je.id)}
@@ -198,11 +208,20 @@ export const AccountingReportsView: React.FC<AccountingReportsViewProps> = ({
                     {open ? <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" /> : <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />}
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-mono font-bold text-slate-900">{je.entry_no}</span>
+                        <span className={`font-mono font-bold ${isReturnJe ? 'text-rose-950' : 'text-slate-900'}`}>
+                          {je.entry_no}
+                        </span>
                         <span className="text-slate-400">·</span>
                         <span className="font-mono text-slate-500">{je.entry_date}</span>
                         <span className="text-slate-400">·</span>
-                        <span className="font-mono text-teal-700 font-semibold">{je.source_type}</span>
+                        <span className={`font-mono font-semibold ${isReturnJe ? 'text-rose-700' : 'text-teal-700'}`}>
+                          {je.source_type}
+                        </span>
+                        {isReturnJe && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-700 text-white text-[10px] font-bold">
+                            {lang === 'ar' ? 'مرتجع / RETURN' : 'RETURN'}
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs font-medium text-slate-700 truncate">{je.description}</div>
                     </div>
@@ -333,10 +352,37 @@ export const AccountingReportsView: React.FC<AccountingReportsViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-3 text-sm">
             <h3 className="font-bold text-slate-900 border-b border-slate-200 pb-3">{copy.accounting.incomeStatementTab}</h3>
-            <div className="flex justify-between py-1.5">
-              <span className="text-slate-600">{copy.accounting.revenue}</span>
-              <span dir="ltr" className="font-mono font-semibold tabular-nums">{formatMoney(is.revenue_base, baseCur)}</span>
-            </div>
+            {(() => {
+              const grossSalesAcc = workspace.accounts.find((a) => a.code === '4000');
+              const returnsAcc = workspace.accounts.find((a) => a.code === '4100');
+              const returnsAbs = returnsAcc ? d(returnsAcc.balance_base).abs() : d(0);
+              return (
+                <>
+                  {returnsAbs.gt(0) && grossSalesAcc && (
+                    <>
+                      <div className="flex justify-between py-1 text-xs">
+                        <span className="text-slate-500">{copy.returns.grossSales} (4000)</span>
+                        <span dir="ltr" className="font-mono font-semibold tabular-nums text-slate-700">
+                          {formatMoney(grossSalesAcc.balance_base, baseCur)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between py-1 text-xs">
+                        <span className="text-rose-700 font-semibold">
+                          {copy.returns.totalSalesReturns} (4100) [RETURN]
+                        </span>
+                        <span dir="ltr" className="font-mono font-semibold tabular-nums text-rose-700">
+                          ({formatMoney(returnsAbs.toFixed(2), baseCur)})
+                        </span>
+                      </div>
+                    </>
+                  )}
+                  <div className="flex justify-between py-1.5">
+                    <span className="text-slate-700 font-semibold">{copy.accounting.revenue}</span>
+                    <span dir="ltr" className="font-mono font-semibold tabular-nums">{formatMoney(is.revenue_base, baseCur)}</span>
+                  </div>
+                </>
+              );
+            })()}
             <div className="flex justify-between py-1.5">
               <span className="text-slate-600">{copy.accounting.cogs}</span>
               <span dir="ltr" className="font-mono font-semibold tabular-nums text-red-700">({formatMoney(is.cogs_base, baseCur)})</span>

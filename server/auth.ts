@@ -33,6 +33,10 @@ export interface SessionClaims {
   email: string;
   fullName: string;
   role: UserRole;
+  canVoidInvoice?: boolean;
+  canEditInvoice?: boolean;
+  shiftId?: string;
+  terminalId?: string;
   exp: number;
 }
 

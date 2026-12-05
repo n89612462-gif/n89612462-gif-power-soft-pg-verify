@@ -3,12 +3,18 @@ import assert from 'node:assert/strict';
 import {
   calculateLineTotals,
   calculateRealizedFxDifference,
+  calculateRemainingReturnQuantities,
+  calculateShiftSummary,
   calculateWeightedAverageCost,
   d,
   encodeZatcaTlv,
   isValidEan13,
   normalizeBarcodeInput,
+  resolveScannedProductFields,
   validateJournalBalance,
+  validatePosCheckoutGuards,
+  validatePostCheckoutAuthorization,
+  validateReturnQuantities,
 } from './accounting.ts';
 
 test('decimal arithmetic eliminates binary float drift (0.1 + 0.2 === 0.30)', () => {
@@ -104,3 +110,189 @@ test('ZATCA TLV Base64 encodes Arabic UTF-8 byte lengths & normalizes Arabic-Ind
   assert.equal(isValidEan13('6291004150125'), false);
   assert.equal(isValidEan13('4006381333931'), true);
 });
+
+test('return allowance tracks partial returns and blocks excess or duplicate returns', () => {
+  const allowance = calculateRemainingReturnQuantities(
+    [
+      { product_id: 'p1', qty: '5' },
+      { product_id: 'p2', qty: '3' },
+    ],
+    [{ product_id: 'p1', qty: '2' }]
+  );
+  assert.equal(allowance.p1.originalQty, '5.0000');
+  assert.equal(allowance.p1.returnedQty, '2.0000');
+  assert.equal(allowance.p1.remainingQty, '3.0000');
+  assert.equal(allowance.p2.remainingQty, '3.0000');
+
+  // Valid partial return
+  validateReturnQuantities([{ product_id: 'p1', qty: '3' }], allowance);
+
+  // Split duplicate lines exceeding remaining (2 + 2 = 4 > 3) must fail
+  assert.throws(
+    () =>
+      validateReturnQuantities(
+        [
+          { product_id: 'p1', qty: '2' },
+          { product_id: 'p1', qty: '2' },
+        ],
+        allowance
+      ),
+    /exceeds remaining returnable quantity/
+  );
+
+  // Product not in original invoice must fail
+  assert.throws(
+    () => validateReturnQuantities([{ product_id: 'p99', qty: '1' }], allowance),
+    /no eligible sold\/purchased quantity/
+  );
+});
+
+test('resolveScannedProductFields normalizes Arabic-Indic digits and fills SKU only when empty', () => {
+  const withEmptySku = resolveScannedProductFields(' ٦٢٩١٠٠٩٩٩٨٨٨١\n', '');
+  assert.equal(withEmptySku.barcode, '6291009998881');
+  assert.equal(withEmptySku.sku, '6291009998881');
+  assert.equal(withEmptySku.autoFilledSku, true);
+
+  const withExistingSku = resolveScannedProductFields('CODE-128-XYZ', 'PR-777');
+  assert.equal(withExistingSku.barcode, 'CODE-128-XYZ');
+  assert.equal(withExistingSku.sku, 'PR-777');
+  assert.equal(withExistingSku.autoFilledSku, false);
+});
+
+test('calculateShiftSummary reconciles opening float, cash/credit/card sales, returns, voided exclusion, and variance', () => {
+  const summary = calculateShiftSummary({
+    openingCashBase: '10000.00',
+    closingCashCountedBase: '13450.00',
+    invoices: [
+      { doc_type: 'SALE', status: 'POSTED', payment_method: 'CASH', total_base: '5000.00', paid_tx: '5000.00', exchange_rate: '1' },
+      { doc_type: 'SALE', status: 'POSTED', payment_method: 'CREDIT', total_base: '4000.00', paid_tx: '0.00', exchange_rate: '1' },
+      { doc_type: 'SALE', status: 'POSTED', payment_method: 'CARD', total_base: '2500.00', paid_tx: '2500.00', exchange_rate: '1' },
+      { doc_type: 'RETURN', status: 'POSTED', payment_method: 'CASH', total_base: '1500.00', paid_tx: '1500.00', exchange_rate: '1' },
+      // Voided cash invoice must be ignored in net totals
+      { doc_type: 'SALE', status: 'VOIDED', payment_method: 'CASH', total_base: '9999.00', paid_tx: '9999.00', exchange_rate: '1' },
+    ],
+  });
+
+  assert.equal(summary.totalCashSalesBase, '5000.00');
+  assert.equal(summary.totalCreditSalesBase, '4000.00');
+  assert.equal(summary.totalCardBankSalesBase, '2500.00');
+  assert.equal(summary.totalReturnsBase, '1500.00');
+  assert.equal(summary.expectedCashBase, '13500.00');
+  assert.equal(summary.cashVarianceBase, '-50.00');
+  assert.equal(summary.invoiceCount, 4);
+});
+
+test('POS checkout guards enforce active shift, credit permission, max discount %, & block anonymous credit', () => {
+  assert.throws(
+    () =>
+      validatePosCheckoutGuards({
+        enforceOpenShift: true,
+        hasOpenShift: false,
+        lineCount: 1,
+        docType: 'SALE',
+        paymentMethod: 'CASH',
+        totalTx: '100',
+        paidTx: '100',
+        customerId: null,
+      }),
+    /active cashier shift session/i
+  );
+
+  assert.throws(
+    () =>
+      validatePosCheckoutGuards({
+        enforceOpenShift: true,
+        hasOpenShift: true,
+        lineCount: 1,
+        docType: 'SALE',
+        paymentMethod: 'CREDIT',
+        totalTx: '100',
+        paidTx: '0',
+        customerId: 'cust-1',
+        allowCreditSales: false,
+      }),
+    /Credit sales are disabled/i
+  );
+
+  assert.throws(
+    () =>
+      validatePosCheckoutGuards({
+        enforceOpenShift: true,
+        hasOpenShift: true,
+        lineCount: 1,
+        docType: 'SALE',
+        paymentMethod: 'CASH',
+        totalTx: '90',
+        paidTx: '90',
+        customerId: null,
+        maxDiscountPct: '5.00',
+        lines: [{ qty: '1', unit_price: '100', discount_amount: '10' }],
+      }),
+    /exceeds shift max discount limit/i
+  );
+
+  assert.throws(
+    () =>
+      validatePosCheckoutGuards({
+        enforceOpenShift: true,
+        hasOpenShift: true,
+        lineCount: 1,
+        docType: 'SALE',
+        paymentMethod: 'CREDIT',
+        totalTx: '100',
+        paidTx: '0',
+        customerId: null,
+      }),
+    /Customer selection is strictly required/i
+  );
+
+  validatePosCheckoutGuards({
+    enforceOpenShift: true,
+    hasOpenShift: true,
+    lineCount: 1,
+    docType: 'SALE',
+    paymentMethod: 'CREDIT',
+    totalTx: '95',
+    paidTx: '0',
+    customerId: 'cust-1',
+    allowCreditSales: true,
+    maxDiscountPct: '10.00',
+    lines: [{ qty: '1', unit_price: '100', discount_amount: '5' }],
+  });
+});
+
+test('post-checkout authorization requires mandatory reason and shift permission or Manager PIN override', () => {
+  assert.throws(
+    () =>
+      validatePostCheckoutAuthorization({
+        actorRole: 'CASHIER',
+        hasExplicitPermission: true,
+        shiftAllowsEditVoid: true,
+        managerOverrideVerified: false,
+        reason: ' ',
+      }),
+    /mandatory reason/i
+  );
+
+  assert.throws(
+    () =>
+      validatePostCheckoutAuthorization({
+        actorRole: 'CASHIER',
+        hasExplicitPermission: true,
+        shiftAllowsEditVoid: false,
+        managerOverrideVerified: false,
+        reason: 'Wrong item scanned',
+      }),
+    /Manager PIN override/i
+  );
+
+  // Permitted with Manager PIN override even if shift disallows direct edit/void
+  validatePostCheckoutAuthorization({
+    actorRole: 'CASHIER',
+    hasExplicitPermission: false,
+    shiftAllowsEditVoid: false,
+    managerOverrideVerified: true,
+    reason: 'Customer changed payment method',
+  });
+});
+

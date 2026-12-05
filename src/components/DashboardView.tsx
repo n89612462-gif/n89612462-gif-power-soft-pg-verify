@@ -15,6 +15,7 @@ import {
   Plus,
   BookOpen,
   ArrowUpRight,
+  RotateCcw,
 } from 'lucide-react';
 
 interface DashboardViewProps {
@@ -118,6 +119,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ lang, workspace, o
           >
             <ShoppingCart className="w-4 h-4" />
             <span>{copy.nav.pos}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('returns')}
+            data-testid="dash-returns-btn"
+            className="inline-flex items-center gap-1.5 px-3.5 h-10 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-xs font-bold hover:bg-rose-100 cursor-pointer whitespace-nowrap"
+          >
+            <RotateCcw className="w-4 h-4 text-rose-700" />
+            <span>{copy.nav.returns}</span>
           </button>
           <button
             type="button"
@@ -237,23 +247,63 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ lang, workspace, o
             </button>
           </div>
           <div className="divide-y divide-slate-100">
-            {workspace.sales.slice(0, 5).map((s) => (
-              <div key={s.id} className="px-5 py-3 flex items-center justify-between text-xs gap-2">
-                <div className="min-w-0">
-                  <div className="font-mono font-bold text-slate-900">{s.invoice_no}</div>
-                  <div className="text-slate-500 truncate">
-                    {pickName(lang, s.customer_name_ar, s.customer_name_en)} · {s.payment_method}
+            {workspace.sales.slice(0, 5).map((s) => {
+              const isVoided = s.status === 'VOIDED';
+              return (
+                <div
+                  key={s.id}
+                  className={`px-5 py-3 flex items-center justify-between text-xs gap-2 ${
+                    isVoided ? 'bg-slate-50/70 opacity-75' : s.doc_type === 'RETURN' ? 'bg-rose-50/50' : ''
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`font-mono font-bold ${
+                          isVoided
+                            ? 'text-slate-500 line-through'
+                            : s.doc_type === 'RETURN'
+                              ? 'text-rose-900'
+                              : 'text-slate-900'
+                        }`}
+                      >
+                        {s.invoice_no}
+                      </span>
+                      {s.doc_type === 'RETURN' && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-700 text-white text-[10px] font-bold">
+                          {lang === 'ar' ? 'مرتجع / RETURN' : 'RETURN'}
+                        </span>
+                      )}
+                      {isVoided && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-700 text-white text-[10px] font-bold">
+                          {copy.pos.voidedBadge}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-slate-500 truncate">
+                      {pickName(lang, s.customer_name_ar, s.customer_name_en)} · {s.payment_method}
+                      {s.original_invoice_no ? ` · ← ${s.original_invoice_no}` : ''}
+                    </div>
+                  </div>
+                  <div className="text-end shrink-0">
+                    <div
+                      dir="ltr"
+                      className={`font-mono font-bold tabular-nums ${
+                        isVoided
+                          ? 'text-slate-400 line-through'
+                          : s.doc_type === 'RETURN'
+                            ? 'text-rose-700'
+                            : 'text-slate-900'
+                      }`}
+                    >
+                      {s.doc_type === 'RETURN' ? '-' : ''}
+                      {formatMoney(s.total_tx, s.currency_code)}
+                    </div>
+                    <div className="text-[11px] text-slate-400">{s.created_at.slice(0, 10)}</div>
                   </div>
                 </div>
-                <div className="text-end shrink-0">
-                  <div className={`font-mono font-bold tabular-nums ${s.doc_type === 'RETURN' ? 'text-red-700' : 'text-slate-900'}`}>
-                    {s.doc_type === 'RETURN' ? '-' : ''}
-                    {formatMoney(s.total_tx, s.currency_code)}
-                  </div>
-                  <div className="text-[11px] text-slate-400">{s.created_at.slice(0, 10)}</div>
-                </div>
-              </div>
-            ))}
+              );
+            })}
             {workspace.sales.length === 0 && (
               <div className="p-6 text-center text-xs text-slate-500">
                 {lang === 'ar' ? 'لا توجد فواتير مبيعات بعد.' : 'No sales invoices posted yet.'}

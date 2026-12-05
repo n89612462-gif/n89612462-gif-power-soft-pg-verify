@@ -9,7 +9,9 @@ import {
   updateOutboxStatus,
   type OfflineOutboxItem,
 } from './lib/offlineDb.ts';
+import { CashierTerminalShell } from './components/CashierTerminalShell.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
+import { LandingPage } from './components/LandingPage.tsx';
 import { LayoutShell, type NavTab } from './components/LayoutShell.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { PosView } from './components/PosView.tsx';
@@ -18,14 +20,28 @@ import { SalesPurchasesView } from './components/SalesPurchasesView.tsx';
 import { PartiesExpensesView } from './components/PartiesExpensesView.tsx';
 import { AccountingReportsView } from './components/AccountingReportsView.tsx';
 import { SettingsAuditView } from './components/SettingsAuditView.tsx';
+import { ReturnsCenterView } from './components/ReturnsCenterView.tsx';
 
 export default function App() {
   const [lang, setLang] = useState<Language>('ar');
   const [auth, setAuth] = useState<AuthResponse | null>(null);
+  const [entryView, setEntryView] = useState<'landing' | 'auth'>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('view') === 'tour') {
+        return 'landing';
+      }
+    }
+    return 'auth';
+  });
+  const [authInitialTab, setAuthInitialTab] = useState<'login' | 'register'>('login');
+  const [demoLoading, setDemoLoading] = useState(false);
+  const [demoError, setDemoError] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceBootstrap | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [posInitialMode, setPosInitialMode] = useState<'SALE' | 'RETURN'>('SALE');
 
   const [browserOffline, setBrowserOffline] = useState(!navigator.onLine);
   const [manualOffline, setManualOffline] = useState(false);
@@ -93,6 +109,8 @@ export default function App() {
             journals: [],
             movements: [],
             auditLogs: [],
+            sessions: [],
+            staff: [],
             statements: {
               trial_balance: [],
               income_statement: {
@@ -175,14 +193,50 @@ export default function App() {
     setAuth(null);
     setWorkspace(null);
     setActiveTab('dashboard');
+    setEntryView('auth');
   };
 
+  const handleLaunchDemoFromLanding = useCallback(async () => {
+    setDemoError(null);
+    setDemoLoading(true);
+    try {
+      const demoAuth = await api.demoLogin();
+      setAuthToken(demoAuth.token);
+      setAuth(demoAuth);
+    } catch (err) {
+      setDemoError(err instanceof Error ? err.message : 'Demo sign-in failed');
+    } finally {
+      setDemoLoading(false);
+    }
+  }, []);
+
   if (!auth) {
+    if (entryView === 'landing') {
+      return (
+        <LandingPage
+          lang={lang}
+          demoLoading={demoLoading}
+          demoError={demoError}
+          onToggleLang={() => setLang((prev) => (prev === 'ar' ? 'en' : 'ar'))}
+          onLaunchDemo={handleLaunchDemoFromLanding}
+          onOpenAuth={(tab) => {
+            setAuthInitialTab(tab);
+            setEntryView('auth');
+          }}
+        />
+      );
+    }
+
     return (
       <AuthScreen
         lang={lang}
+        initialTab={authInitialTab}
         onToggleLang={() => setLang((prev) => (prev === 'ar' ? 'en' : 'ar'))}
-        onAuthenticated={(a) => setAuth(a)}
+        onBackToLanding={() => setEntryView('landing')}
+        onAuthenticated={(a) => {
+          setAuth(a);
+          setActiveTab(a.user.role === 'CASHIER' ? 'pos' : 'dashboard');
+        }}
       />
     );
   }
@@ -201,12 +255,45 @@ export default function App() {
 
   const pendingCount = outboxItems.filter((i) => i.status !== 'SYNCED').length;
 
+  // Strict Role Separation: CASHIER opens EXCLUSIVELY the distraction-free POS Terminal
+  if (auth.user.role === 'CASHIER') {
+    return (
+      <CashierTerminalShell
+        lang={lang}
+        onToggleLang={() => setLang((prev) => (prev === 'ar' ? 'en' : 'ar'))}
+        workspace={workspace}
+        user={auth.user}
+        isOfflineSimulated={isOffline}
+        onToggleOffline={() => setManualOffline((prev) => !prev)}
+        pendingOutboxCount={pendingCount}
+        syncing={syncing}
+        onSyncNow={syncOutboxNow}
+        onLogout={handleLogout}
+      >
+        <PosView
+          lang={lang}
+          workspace={workspace}
+          user={auth.user}
+          isCashierTerminal={true}
+          isOffline={isOffline}
+          initialMode="SALE"
+          onRefreshWorkspace={refreshWorkspace}
+          onOutboxChanged={() => refreshOutbox(workspace.company.id)}
+          onLogout={handleLogout}
+        />
+      </CashierTerminalShell>
+    );
+  }
+
   return (
     <LayoutShell
       lang={lang}
       onToggleLang={() => setLang((prev) => (prev === 'ar' ? 'en' : 'ar'))}
       activeTab={activeTab}
-      onSelectTab={setActiveTab}
+      onSelectTab={(tab) => {
+        if (tab === 'pos') setPosInitialMode('SALE');
+        setActiveTab(tab);
+      }}
       workspace={workspace}
       user={auth.user}
       isOfflineSimulated={isOffline}
@@ -223,9 +310,22 @@ export default function App() {
         <PosView
           lang={lang}
           workspace={workspace}
+          user={auth.user}
           isOffline={isOffline}
+          initialMode={posInitialMode}
           onRefreshWorkspace={refreshWorkspace}
           onOutboxChanged={() => refreshOutbox(workspace.company.id)}
+        />
+      )}
+      {activeTab === 'returns' && (
+        <ReturnsCenterView
+          lang={lang}
+          workspace={workspace}
+          onRefreshWorkspace={refreshWorkspace}
+          onOpenPosReturn={() => {
+            setPosInitialMode('RETURN');
+            setActiveTab('pos');
+          }}
         />
       )}
       {activeTab === 'inventory' && (
@@ -252,3 +352,4 @@ export default function App() {
     </LayoutShell>
   );
 }
+

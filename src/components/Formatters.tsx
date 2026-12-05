@@ -125,6 +125,7 @@ export const ReceiptModal: React.FC<{
 }> = ({ invoice, company, lang, onClose }) => {
   if (!invoice) return null;
   const copy = t(lang);
+  const isReturn = invoice.doc_type === 'RETURN';
   const tlv = encodeZatcaTlv({
     sellerName: pickName(lang, company.name_ar, company.name_en),
     vatNumber: company.tax_number || '300000000000003',
@@ -140,10 +141,16 @@ export const ReceiptModal: React.FC<{
       aria-modal="true"
     >
       <div className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden">
-        <div className="no-print flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-            <QrCode className="w-4 h-4 text-teal-700" />
-            <span>{copy.pos.receiptTitle} · {invoice.invoice_no}</span>
+        <div
+          className={`no-print flex items-center justify-between px-4 py-3 border-b ${
+            isReturn ? 'bg-rose-50 border-rose-200' : 'bg-slate-50 border-slate-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 min-w-0">
+            <QrCode className={`w-4 h-4 shrink-0 ${isReturn ? 'text-rose-700' : 'text-teal-700'}`} />
+            <span className="truncate">
+              {isReturn ? copy.pos.returnReceiptTitle : copy.pos.receiptTitle} · {invoice.invoice_no}
+            </span>
           </div>
           <button
             type="button"
@@ -158,11 +165,18 @@ export const ReceiptModal: React.FC<{
         <div className="p-5 overflow-y-auto font-mono text-xs text-slate-900 space-y-3" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
           <div className="text-center border-b border-dashed border-slate-300 pb-3 space-y-1">
             <div className="text-base font-bold font-sans">{pickName(lang, company.name_ar, company.name_en)}</div>
-            <div className="text-slate-600">{copy.pos.receiptTitle}</div>
+            <div className={isReturn ? 'font-sans font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded py-1 px-2 inline-block' : 'text-slate-600'}>
+              {isReturn ? copy.pos.returnReceiptTitle : copy.pos.receiptTitle}
+            </div>
             {company.tax_number && <div className="text-[11px] text-slate-500">VAT: {company.tax_number}</div>}
             <div className="text-[11px] text-slate-600">
               {invoice.invoice_no} · {new Date(invoice.created_at).toLocaleString(lang === 'ar' ? 'ar-YE' : 'en-US')}
             </div>
+            {isReturn && invoice.original_invoice_no && (
+              <div className="text-[11px] font-semibold text-rose-700">
+                {copy.returns.originalRef}: {invoice.original_invoice_no}
+              </div>
+            )}
             <div className="text-[11px] text-slate-600">
               {pickName(lang, invoice.customer_name_ar, invoice.customer_name_en)} · {invoice.payment_method}
             </div>
@@ -183,7 +197,10 @@ export const ReceiptModal: React.FC<{
                     {pickName(lang, line.product_name_ar, line.product_name_en)}
                   </td>
                   <td className="py-1.5 text-center tabular-nums">{Number(line.qty)}</td>
-                  <td className="py-1.5 text-end tabular-nums">{formatMoney(line.line_total_tx, invoice.currency_code)}</td>
+                  <td dir="ltr" className={`py-1.5 text-end tabular-nums ${isReturn ? 'text-rose-700 font-semibold' : ''}`}>
+                    {isReturn ? '-' : ''}
+                    {formatMoney(line.line_total_tx, invoice.currency_code)}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -192,19 +209,28 @@ export const ReceiptModal: React.FC<{
           <div className="border-t border-dashed border-slate-300 pt-2 space-y-1 text-xs">
             <div className="flex justify-between">
               <span className="font-sans text-slate-600">{copy.pos.subtotal}</span>
-              <span className="tabular-nums">{formatMoney(invoice.subtotal_tx, invoice.currency_code)}</span>
+              <span dir="ltr" className="tabular-nums">
+                {isReturn ? '-' : ''}
+                {formatMoney(invoice.subtotal_tx, invoice.currency_code)}
+              </span>
             </div>
             <div className="flex justify-between">
               <span className="font-sans text-slate-600">{copy.pos.tax}</span>
-              <span className="tabular-nums">{formatMoney(invoice.tax_tx, invoice.currency_code)}</span>
+              <span dir="ltr" className="tabular-nums">
+                {isReturn ? '-' : ''}
+                {formatMoney(invoice.tax_tx, invoice.currency_code)}
+              </span>
             </div>
-            <div className="flex justify-between text-sm font-bold pt-1 border-t border-slate-200">
-              <span className="font-sans">{copy.pos.total}</span>
-              <span className="tabular-nums">{formatMoney(invoice.total_tx, invoice.currency_code)}</span>
+            <div className={`flex justify-between text-sm font-bold pt-1 border-t border-slate-200 ${isReturn ? 'text-rose-700' : ''}`}>
+              <span className="font-sans">{isReturn ? copy.pos.returnTotal : copy.pos.total}</span>
+              <span dir="ltr" className="tabular-nums">
+                {isReturn ? '-' : ''}
+                {formatMoney(invoice.total_tx, invoice.currency_code)}
+              </span>
             </div>
             <div className="flex justify-between text-[11px] text-slate-600">
-              <span className="font-sans">{copy.pos.paidAmount}</span>
-              <span className="tabular-nums">{formatMoney(invoice.paid_tx, invoice.currency_code)}</span>
+              <span className="font-sans">{isReturn ? copy.pos.refundAmount : copy.pos.paidAmount}</span>
+              <span dir="ltr" className="tabular-nums">{formatMoney(invoice.paid_tx, invoice.currency_code)}</span>
             </div>
           </div>
 

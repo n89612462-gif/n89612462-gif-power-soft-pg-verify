@@ -110,9 +110,14 @@ export interface SalesInvoice {
   company_id: string;
   branch_id: string;
   warehouse_id: string;
+  session_id?: string | null;
+  terminal_id?: string | null;
+  cashier_id?: string | null;
+  cashier_name?: string | null;
   invoice_no: string;
   doc_type: 'SALE' | 'RETURN';
   original_invoice_id: string | null;
+  original_invoice_no?: string | null;
   customer_id: string | null;
   customer_name_ar: string;
   customer_name_en: string;
@@ -126,10 +131,16 @@ export interface SalesInvoice {
   total_base: string;
   paid_tx: string;
   payment_method: 'CASH' | 'CARD' | 'CREDIT' | 'BANK';
-  status: 'POSTED';
+  status: 'POSTED' | 'VOIDED';
   journal_entry_id: string;
   offline_ref: string | null;
   idempotency_key: string;
+  voided_at?: string | null;
+  voided_by?: string | null;
+  void_reason?: string | null;
+  last_edited_at?: string | null;
+  last_edited_by?: string | null;
+  edit_reason?: string | null;
   created_at: string;
   lines?: SalesInvoiceLine[];
 }
@@ -149,6 +160,19 @@ export interface SalesInvoiceLine {
   cogs_base: string;
 }
 
+export interface PurchaseInvoiceLine {
+  id: string;
+  invoice_id: string;
+  product_id: string;
+  product_name_ar: string;
+  product_name_en: string;
+  qty: string;
+  unit_cost_tx: string;
+  tax_rate: string;
+  tax_tx: string;
+  line_total_tx: string;
+}
+
 export interface PurchaseInvoice {
   id: string;
   company_id: string;
@@ -157,6 +181,7 @@ export interface PurchaseInvoice {
   invoice_no: string;
   doc_type: 'PURCHASE' | 'RETURN';
   original_invoice_id: string | null;
+  original_invoice_no?: string | null;
   supplier_id: string;
   supplier_name_ar: string;
   supplier_name_en: string;
@@ -170,6 +195,7 @@ export interface PurchaseInvoice {
   payment_method: 'CASH' | 'BANK' | 'CREDIT';
   journal_entry_id: string;
   created_at: string;
+  lines?: PurchaseInvoiceLine[];
 }
 
 export interface JournalLine {
@@ -255,7 +281,75 @@ export interface AuditLogRecord {
   entity_type: string;
   entity_id: string;
   summary: string;
+  session_id?: string | null;
+  terminal_id?: string | null;
+  cashier_id?: string | null;
+  manager_override_by?: string | null;
   hash_chain: string;
+  created_at: string;
+}
+
+export type ShiftLifecycleStatus =
+  | 'PENDING_HANDOVER'
+  | 'ACTIVE'
+  | 'CLOSED_PENDING_AUDIT'
+  | 'AUDITED_POSTED';
+
+export interface CashRegisterSession {
+  id: string;
+  company_id: string;
+  branch_id: string;
+  warehouse_id: string;
+  warehouse_name_ar?: string;
+  warehouse_name_en?: string;
+  terminal_id: string;
+  terminal_name: string;
+  cashier_id: string;
+  cashier_name: string;
+  session_no: string;
+  status: ShiftLifecycleStatus;
+  allow_credit_sales: boolean;
+  allow_invoice_edit_void: boolean;
+  max_discount_pct: string;
+  opening_cash_base: string;
+  closing_cash_counted_base: string | null;
+  expected_cash_base: string;
+  cash_variance_base: string;
+  total_cash_sales_base: string;
+  total_credit_sales_base: string;
+  total_card_bank_sales_base: string;
+  total_returns_base: string;
+  invoice_count: number;
+  notes: string;
+  created_by?: string | null;
+  blind_mode?: boolean;
+  opened_at: string;
+  closed_at: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+}
+
+export interface CashierDirectoryItem {
+  id: string;
+  company_id: string;
+  full_name: string;
+  company_name_ar: string;
+  company_name_en: string;
+  base_currency: string;
+  is_demo: boolean;
+  can_void_invoice: boolean;
+  can_edit_invoice: boolean;
+}
+
+export interface StaffMember {
+  id: string;
+  company_id: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  can_void_invoice: boolean;
+  can_edit_invoice: boolean;
+  is_active: boolean;
   created_at: string;
 }
 

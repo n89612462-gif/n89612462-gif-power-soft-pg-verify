@@ -14,8 +14,9 @@ interface AuthenticatedRequest extends Request {
 function getHttpStatus(err: unknown): number {
   const msg = err instanceof Error ? err.message : '';
   if (/not found/i.test(msg)) return 404;
-  if (/invalid email|password|unauthorized/i.test(msg)) return 401;
-  if (/forbidden|exceeded|already been reversed|required|cannot|must|rejected|insufficient/i.test(msg)) return 400;
+  if (/invalid manager pin override|permission denied|forbidden/i.test(msg)) return 403;
+  if (/invalid email|password|invalid cashier|invalid manager pin|invalid shift access code|unauthorized/i.test(msg)) return 401;
+  if (/exceeded|already been reversed|already been closed|required|cannot|must|rejected|insufficient|already/i.test(msg)) return 400;
   return 400;
 }
 
@@ -46,13 +47,25 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     next();
   };
 
-  // Health & public company discovery (only non-sensitive metadata)
+  const requireManager = (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    if (!req.auth || req.auth.role === 'CASHIER') {
+      res.status(403).json({ error: 'Forbidden: Manager privileges required' });
+      return;
+    }
+    next();
+  };
+
+  // Health & public company/cashier discovery (only non-sensitive metadata)
   app.get('/api/v1/health', (_req, res) => {
     res.json({ ok: true, service: 'POWER SOFT ERP/POS', timestamp: new Date().toISOString() });
   });
 
   app.get('/api/v1/companies', (_req, res) => {
     res.json({ companies: erp.listCompanies() });
+  });
+
+  app.get('/api/v1/auth/cashiers', (_req, res) => {
+    res.json({ cashiers: erp.listPublicCashierDirectory() });
   });
 
   app.post('/api/v1/auth/demo-login', (_req, res) => {
@@ -70,6 +83,8 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
         email: auth.user.email,
         fullName: auth.user.full_name,
         role: auth.user.role,
+        canVoidInvoice: auth.user.can_void_invoice,
+        canEditInvoice: auth.user.can_edit_invoice,
       });
       res.json({ token, user: auth.user, company: auth.company });
     } catch (err) {
@@ -91,10 +106,105 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
         email: auth.user.email,
         fullName: auth.user.full_name,
         role: auth.user.role,
+        canVoidInvoice: auth.user.can_void_invoice,
+        canEditInvoice: auth.user.can_edit_invoice,
       });
       res.json({ token, user: auth.user, company: auth.company });
     } catch (err) {
       res.status(401).json({ error: err instanceof Error ? err.message : 'Authentication failed' });
+    }
+  });
+
+  app.post('/api/v1/auth/cashier-login', (req, res) => {
+    try {
+      const { cashier_id, pin } = req.body ?? {};
+      if (!cashier_id || !pin) {
+        res.status(400).json({ error: 'Cashier selection and PIN are required' });
+        return;
+      }
+      const auth = erp.authenticateCashierByPin(String(cashier_id), String(pin));
+      const token = signSessionToken({
+        userId: auth.user.id,
+        companyId: auth.company.id,
+        email: auth.user.email,
+        fullName: auth.user.full_name,
+        role: auth.user.role,
+        canVoidInvoice: auth.user.can_void_invoice,
+        canEditInvoice: auth.user.can_edit_invoice,
+      });
+      res.json({ token, user: auth.user, company: auth.company });
+    } catch (err) {
+      res.status(401).json({ error: err instanceof Error ? err.message : 'Cashier authentication failed' });
+    }
+  });
+
+  app.post('/api/v1/auth/shift-login', (req, res) => {
+    try {
+      const { shift_access_code, company_id } = req.body ?? {};
+      if (!shift_access_code || !String(shift_access_code).trim()) {
+        res.status(400).json({ error: 'Shift Access Code is required' });
+        return;
+      }
+      const auth = erp.authenticateByShiftAccessCode(
+        String(shift_access_code),
+        company_id ? String(company_id) : undefined
+      );
+      const token = signSessionToken({
+        userId: auth.user.id,
+        companyId: auth.company.id,
+        email: auth.user.email,
+        fullName: auth.user.full_name,
+        role: auth.user.role,
+        canVoidInvoice: auth.user.can_void_invoice,
+        canEditInvoice: auth.user.can_edit_invoice,
+        shiftId: auth.user.shift_id,
+        terminalId: auth.user.terminal_id,
+      });
+      res.json({ token, user: auth.user, company: auth.company, session: auth.session });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Shift authentication failed';
+      const status = /already been closed/i.test(msg) ? 409 : 401;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/v1/auth/manager-pin-login', (req, res) => {
+    try {
+      const { company_id, pin, email } = req.body ?? {};
+      if (!pin) {
+        res.status(400).json({ error: 'Manager PIN is required' });
+        return;
+      }
+      const companies = erp.listCompanies();
+      const targetCompanyId = company_id
+        ? String(company_id)
+        : (companies.find((c) => c.is_demo)?.id ?? companies[0]?.id ?? '');
+      if (!targetCompanyId) {
+        res.status(404).json({ error: 'No company available' });
+        return;
+      }
+      const auth = erp.authenticateManagerByPin(targetCompanyId, String(pin), email ? String(email) : undefined);
+      const token = signSessionToken({
+        userId: auth.user.id,
+        companyId: auth.company.id,
+        email: auth.user.email,
+        fullName: auth.user.full_name,
+        role: auth.user.role,
+        canVoidInvoice: true,
+        canEditInvoice: true,
+      });
+      res.json({ token, user: auth.user, company: auth.company });
+    } catch (err) {
+      res.status(401).json({ error: err instanceof Error ? err.message : 'Manager PIN login failed' });
+    }
+  });
+
+  app.post('/api/v1/auth/manager-pin', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
+    try {
+      const result = erp.updateManagerPin(req.auth!.companyId, req.auth!.userId, req.auth!.email, String(req.body?.pin ?? ''));
+      res.json(result);
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to update Manager PIN' });
     }
   });
 
@@ -110,6 +220,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
         full_name: String(body.full_name ?? ''),
         email: String(body.email ?? ''),
         password: String(body.password ?? ''),
+        manager_pin: body.manager_pin ? String(body.manager_pin) : undefined,
         opening_cash: body.opening_cash ? String(body.opening_cash) : '0',
       });
       const token = signSessionToken({
@@ -118,6 +229,8 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
         email: result.user.email,
         fullName: result.user.full_name,
         role: result.user.role,
+        canVoidInvoice: result.user.can_void_invoice,
+        canEditInvoice: result.user.can_edit_invoice,
       });
       res.status(201).json({ token, user: result.user, company: result.company });
     } catch (err) {
@@ -128,14 +241,149 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
   // Protected Tenant-Scoped Routes (companyId derived strictly from verified Bearer token)
   app.get('/api/v1/bootstrap', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
-      const data = erp.getWorkspaceBootstrap(req.auth!.companyId);
+      const data = erp.getWorkspaceBootstrap(req.auth!.companyId, {
+        userId: req.auth!.userId,
+        role: req.auth!.role,
+        shiftId: req.auth!.shiftId,
+      });
       res.json(data);
     } catch (err) {
       res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to load workspace' });
     }
   });
 
-  app.post('/api/v1/products', requireAuth, (req: AuthenticatedRequest, res) => {
+  // POS Shift / Cash Register Sessions
+  app.get('/api/v1/pos/sessions', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      if (req.auth!.role === 'CASHIER') {
+        const list = erp
+          .listCashSessions(req.auth!.companyId, req.auth!.userId)
+          .filter((s) => !req.auth!.shiftId || s.id === req.auth!.shiftId)
+          .map((s) => erp.redactSessionForCashier(s));
+        res.json({ sessions: list });
+        return;
+      }
+      res.json({ sessions: erp.listCashSessions(req.auth!.companyId) });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to fetch sessions' });
+    }
+  });
+
+  app.post('/api/v1/pos/sessions', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
+    try {
+      const session = erp.createPreAuthorizedShift(req.auth!.companyId, req.auth!.email, req.body ?? {});
+      res.status(201).json({ session });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to pre-authorize shift' });
+    }
+  });
+
+  app.post('/api/v1/pos/sessions/open', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const session = erp.openCashSession(
+        req.auth!.companyId,
+        { userId: req.auth!.userId, email: req.auth!.email, fullName: req.auth!.fullName },
+        req.body ?? {}
+      );
+      res.status(201).json({ session });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to open shift' });
+    }
+  });
+
+  app.post('/api/v1/pos/sessions/:id/close', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const session = erp.closeCashSession(
+        req.auth!.companyId,
+        {
+          userId: req.auth!.userId,
+          email: req.auth!.email,
+          role: req.auth!.role,
+          shiftId: req.auth!.shiftId,
+        },
+        String(req.params.id),
+        req.body ?? {}
+      );
+      res.json({
+        session: req.auth!.role === 'CASHIER' ? erp.redactSessionForCashier(session) : session,
+      });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to close shift' });
+    }
+  });
+
+  app.post('/api/v1/pos/sessions/:id/review', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
+    try {
+      const session = erp.reviewCashSession(
+        req.auth!.companyId,
+        req.auth!.email,
+        String(req.params.id),
+        req.body?.notes ? String(req.body.notes) : undefined
+      );
+      res.json({ session });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to review shift' });
+    }
+  });
+
+  // POS Post-Checkout Void & Edit (controlled with permission / Manager PIN override + mandatory reason)
+  app.post('/api/v1/pos/invoices/:id/void', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const invoice = erp.voidSalesInvoice(
+        req.auth!.companyId,
+        { userId: req.auth!.userId, email: req.auth!.email, fullName: req.auth!.fullName, role: req.auth!.role },
+        String(req.params.id),
+        req.body ?? {}
+      );
+      res.json({ invoice });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to void invoice' });
+    }
+  });
+
+  app.post('/api/v1/pos/invoices/:id/edit', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const invoice = erp.editSalesInvoice(
+        req.auth!.companyId,
+        { userId: req.auth!.userId, email: req.auth!.email, fullName: req.auth!.fullName, role: req.auth!.role },
+        String(req.params.id),
+        req.body ?? {}
+      );
+      res.json({ invoice });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to edit invoice' });
+    }
+  });
+
+  // Staff & Cashier Management (Manager Only)
+  app.get('/api/v1/staff', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
+    try {
+      res.json({ staff: erp.listStaffMembers(req.auth!.companyId) });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to load staff' });
+    }
+  });
+
+  app.post('/api/v1/staff/cashiers', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
+    try {
+      const member = erp.createCashier(req.auth!.companyId, req.auth!.email, req.body ?? {});
+      res.status(201).json({ member });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to create cashier' });
+    }
+  });
+
+  app.patch('/api/v1/staff/cashiers/:id', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
+    try {
+      const member = erp.updateCashier(req.auth!.companyId, req.auth!.email, String(req.params.id), req.body ?? {});
+      res.json({ member });
+    } catch (err) {
+      res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Failed to update cashier' });
+    }
+  });
+
+  // Back-Office Inventory & Product Routes (Manager Only)
+  app.post('/api/v1/products', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const product = erp.createProduct(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ product });
@@ -144,7 +392,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/products/import', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/products/import', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const items = Array.isArray(req.body?.items) ? req.body.items : [];
       const result = erp.importProductsBatch(req.auth!.companyId, req.auth!.email, items);
@@ -154,7 +402,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/inventory/adjust-or-transfer', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/inventory/adjust-or-transfer', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const result = erp.adjustOrTransferStock(req.auth!.companyId, req.auth!.email, req.body);
       res.json(result);
@@ -163,7 +411,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/warehouses', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/warehouses', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const warehouse = erp.createWarehouse(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ warehouse });
@@ -174,6 +422,10 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
 
   app.post('/api/v1/parties', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
+      if (req.auth!.role === 'CASHIER' && req.body?.party_type !== 'CUSTOMER') {
+        res.status(403).json({ error: 'Forbidden: Cashiers may only add POS customers' });
+        return;
+      }
       const party = erp.createParty(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ party });
     } catch (err) {
@@ -183,14 +435,20 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
 
   app.post('/api/v1/sales', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
-      const invoice = erp.createSale(req.auth!.companyId, req.auth!.email, req.body);
+      const invoice = erp.createSale(req.auth!.companyId, req.auth!.email, req.body, {
+        userId: req.auth!.userId,
+        fullName: req.auth!.fullName,
+        role: req.auth!.role,
+        shiftId: req.auth!.shiftId,
+        terminalId: req.auth!.terminalId,
+      });
       res.status(201).json({ invoice });
     } catch (err) {
       res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Sale posting failed' });
     }
   });
 
-  app.post('/api/v1/purchases', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/purchases', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const invoice = erp.createPurchase(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ invoice });
@@ -199,7 +457,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/payments', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/payments', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const payment = erp.recordPartyPayment(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ payment });
@@ -208,7 +466,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/expenses', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/expenses', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const expense = erp.recordExpense(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ expense });
@@ -217,7 +475,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/accounts', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/accounts', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const account = erp.createAccount(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ account });
@@ -226,7 +484,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/journals', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/journals', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const journal = erp.createManualJournal(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ journal });
@@ -235,7 +493,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/journals/:id/reverse', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/journals/:id/reverse', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const reason = String(req.body?.reason ?? '');
       const reversal = erp.reverseJournalEntry(req.auth!.companyId, req.auth!.email, String(req.params.id), reason);
@@ -245,7 +503,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.patch('/api/v1/currencies/:code', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/v1/currencies/:code', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const currency = erp.updateCurrencyRate(
         req.auth!.companyId,
@@ -259,7 +517,7 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
     }
   });
 
-  app.post('/api/v1/currencies', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/currencies', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const currency = erp.upsertCurrency(req.auth!.companyId, req.auth!.email, req.body);
       res.status(201).json({ currency });
@@ -271,14 +529,20 @@ export function createErpApp(customErp?: ErpService): { app: express.Express; er
   app.post('/api/v1/sync/push', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
       const operations = Array.isArray(req.body?.operations) ? req.body.operations : [];
-      const result = erp.syncOutboxBatch(req.auth!.companyId, req.auth!.email, operations);
+      const result = erp.syncOutboxBatch(req.auth!.companyId, req.auth!.email, operations, {
+        userId: req.auth!.userId,
+        fullName: req.auth!.fullName,
+        role: req.auth!.role,
+        shiftId: req.auth!.shiftId,
+        terminalId: req.auth!.terminalId,
+      });
       res.json(result);
     } catch (err) {
       res.status(getHttpStatus(err)).json({ error: err instanceof Error ? err.message : 'Sync batch failed' });
     }
   });
 
-  app.get('/api/v1/backup/export', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/v1/backup/export', requireAuth, requireManager, (req: AuthenticatedRequest, res) => {
     try {
       const backup = erp.exportCompanyBackup(req.auth!.companyId, req.auth!.email);
       res.json(backup);

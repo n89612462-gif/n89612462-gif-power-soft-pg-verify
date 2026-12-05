@@ -3,18 +3,25 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   calculateLineTotals,
   calculateRealizedFxDifference,
+  calculateRemainingReturnQuantities,
+  calculateShiftSummary,
   calculateWeightedAverageCost,
   d,
   normalizeBarcodeInput,
   roundMoney,
   roundQty,
   validateJournalBalance,
+  validatePosCheckoutGuards,
+  validatePostCheckoutAuthorization,
+  validateReturnQuantities,
 } from '../src/shared/accounting.ts';
 import type {
   Account,
   AccountType,
   AuditLogRecord,
   Branch,
+  CashierDirectoryItem,
+  CashRegisterSession,
   Company,
   CurrencyRate,
   ExpenseRecord,
@@ -27,8 +34,10 @@ import type {
   PriceTaxMode,
   Product,
   PurchaseInvoice,
+  PurchaseInvoiceLine,
   SalesInvoice,
   SalesInvoiceLine,
+  StaffMember,
   StockMovement,
   UserRole,
   Warehouse,
@@ -94,7 +103,13 @@ export class ErpService {
     action: string,
     entityType: string,
     entityId: string,
-    summary: string
+    summary: string,
+    meta?: {
+      sessionId?: string | null;
+      terminalId?: string | null;
+      cashierId?: string | null;
+      managerOverrideBy?: string | null;
+    }
   ): void {
     const prev = this.db
       .prepare('SELECT hash_chain FROM audit_logs WHERE company_id = ? ORDER BY rowid DESC LIMIT 1')
@@ -108,10 +123,26 @@ export class ErpService {
 
     this.db
       .prepare(
-        `INSERT INTO audit_logs (id, company_id, actor_email, action, entity_type, entity_id, summary, hash_chain, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO audit_logs (
+          id, company_id, actor_email, action, entity_type, entity_id, summary,
+          session_id, terminal_id, cashier_id, manager_override_by, hash_chain, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(newId(), companyId, actorEmail, action, entityType, entityId, summary, hash, now);
+      .run(
+        newId(),
+        companyId,
+        actorEmail,
+        action,
+        entityType,
+        entityId,
+        summary,
+        meta?.sessionId ?? null,
+        meta?.terminalId ?? null,
+        meta?.cashierId ?? null,
+        meta?.managerOverrideBy ?? null,
+        hash,
+        now
+      );
   }
 
   private getAccountByRole(companyId: string, role: string): Account {
@@ -122,7 +153,12 @@ export class ErpService {
     return row;
   }
 
-  private nextDocNumber(companyId: string, table: 'journal_entries' | 'sales_invoices' | 'purchase_invoices' | 'payments' | 'expenses', col: string, prefix: string): string {
+  private nextDocNumber(
+    companyId: string,
+    table: 'journal_entries' | 'sales_invoices' | 'purchase_invoices' | 'payments' | 'expenses' | 'cash_register_sessions',
+    col: string,
+    prefix: string
+  ): string {
     const row = this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE company_id = ?`)
       .get(companyId) as { cnt: number };
@@ -265,6 +301,7 @@ export class ErpService {
     ownerEmail: string;
     ownerName: string;
     ownerPassword: string;
+    ownerPin?: string;
   }): { company: Company; branch: Branch; warehouse: Warehouse; userId: string } {
     const now = new Date().toISOString();
     this.db
@@ -334,17 +371,160 @@ export class ErpService {
     }
 
     const userId = newId();
+    const ownerPin = (params.ownerPin ?? '1234').trim();
     this.db
       .prepare(
-        `INSERT INTO users (id, company_id, email, full_name, role, password_hash, preferred_lang, is_active, created_at)
-         VALUES (?, ?, ?, ?, 'OWNER', ?, 'ar', 1, ?)`
+        `INSERT INTO users (
+          id, company_id, email, full_name, role, password_hash, pin_hash,
+          can_void_invoice, can_edit_invoice, preferred_lang, is_active, created_at
+        ) VALUES (?, ?, ?, ?, 'OWNER', ?, ?, 1, 1, 'ar', 1, ?)`
       )
-      .run(userId, params.companyId, params.ownerEmail.toLowerCase(), params.ownerName, hashPassword(params.ownerPassword), now);
+      .run(
+        userId,
+        params.companyId,
+        params.ownerEmail.toLowerCase(),
+        params.ownerName,
+        hashPassword(params.ownerPassword),
+        hashPassword(ownerPin),
+        now
+      );
 
     const company = this.getCompany(params.companyId)!;
     const branch = this.db.prepare('SELECT * FROM branches WHERE id = ?').get(branchId) as unknown as Branch;
     const warehouse = this.db.prepare('SELECT * FROM warehouses WHERE id = ?').get(whId) as unknown as Warehouse;
     return { company, branch, warehouse, userId };
+  }
+
+  private ensureDemoStaffSeeded(companyId: string): void {
+    const now = new Date().toISOString();
+    const owner = this.db
+      .prepare("SELECT id, pin_hash FROM users WHERE company_id = ? AND role = 'OWNER' LIMIT 1")
+      .get(companyId) as { id: string; pin_hash: string | null } | undefined;
+    if (owner && !owner.pin_hash) {
+      this.db
+        .prepare('UPDATE users SET pin_hash = ?, can_void_invoice = 1, can_edit_invoice = 1 WHERE id = ?')
+        .run(hashPassword('1234'), owner.id);
+    }
+
+    const demoCashiers = [
+      {
+        email: 'cashier1@powersoft.app',
+        fullName: 'سالم الكاشير (كاشير ١)',
+        pin: '1111',
+        canVoid: 0,
+        canEdit: 0,
+      },
+      {
+        email: 'cashier2@powersoft.app',
+        fullName: 'ندى أمين الصندوق (صلاحية كاملة)',
+        pin: '2222',
+        canVoid: 1,
+        canEdit: 1,
+      },
+    ];
+
+    const seededCashiers: Array<{ id: string; fullName: string; email: string }> = [];
+    for (const c of demoCashiers) {
+      const exists = this.db
+        .prepare('SELECT id, full_name FROM users WHERE company_id = ? AND email = ? LIMIT 1')
+        .get(companyId, c.email) as { id: string; full_name: string } | undefined;
+      if (!exists) {
+        const cid = newId();
+        this.db
+          .prepare(
+            `INSERT INTO users (
+              id, company_id, email, full_name, role, password_hash, pin_hash,
+              can_void_invoice, can_edit_invoice, preferred_lang, is_active, created_at
+            ) VALUES (?, ?, ?, ?, 'CASHIER', ?, ?, ?, ?, 'ar', 1, ?)`
+          )
+          .run(
+            cid,
+            companyId,
+            c.email,
+            c.fullName,
+            hashPassword(`Cashier#${c.pin}`),
+            hashPassword(c.pin),
+            c.canVoid,
+            c.canEdit,
+            now
+          );
+        seededCashiers.push({ id: cid, fullName: c.fullName, email: c.email });
+      } else {
+        seededCashiers.push({ id: exists.id, fullName: exists.full_name, email: c.email });
+      }
+    }
+
+    // Seed pre-authorized demo multi-terminal shifts if company has no shift access-code shifts yet
+    const existingShiftCount = (
+      this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM cash_register_sessions WHERE company_id = ?')
+        .get(companyId) as { cnt: number }
+    ).cnt;
+
+    if (existingShiftCount === 0 && seededCashiers.length >= 2) {
+      const branch = this.db.prepare('SELECT id FROM branches WHERE company_id = ? LIMIT 1').get(companyId) as { id: string } | undefined;
+      const wh = this.db.prepare('SELECT id FROM warehouses WHERE company_id = ? ORDER BY is_default DESC LIMIT 1').get(companyId) as { id: string } | undefined;
+      if (branch && wh) {
+        const demoShifts = [
+          {
+            terminalId: 'POS-01',
+            terminalName: 'نقطة البيع الرئيسية / POS-01',
+            cashier: seededCashiers[0],
+            openingCash: '10000.00',
+            code: '7711',
+            allowCredit: 1,
+            allowEditVoid: 0,
+            maxDiscountPct: '5.00',
+          },
+          {
+            terminalId: 'POS-02',
+            terminalName: 'الكاشير السريع / POS-02',
+            cashier: seededCashiers[1],
+            openingCash: '15000.00',
+            code: '7722',
+            allowCredit: 1,
+            allowEditVoid: 1,
+            maxDiscountPct: '15.00',
+          },
+        ];
+
+        for (let i = 0; i < demoShifts.length; i++) {
+          const s = demoShifts[i];
+          const inUse = this.findShiftByAccessCodeInternal(s.code, ['PENDING_HANDOVER', 'ACTIVE']);
+          if (inUse) continue;
+          const sid = newId();
+          const sNo = this.nextDocNumber(companyId, 'cash_register_sessions', 'session_no', 'SHF');
+          this.db
+            .prepare(
+              `INSERT INTO cash_register_sessions (
+                id, company_id, branch_id, warehouse_id, terminal_id, terminal_name, shift_access_code_hash,
+                cashier_id, cashier_name, session_no, status, allow_credit_sales, allow_invoice_edit_void,
+                max_discount_pct, opening_cash_base, expected_cash_base, cash_variance_base,
+                total_cash_sales_base, total_credit_sales_base, total_card_bank_sales_base, total_returns_base,
+                invoice_count, notes, created_by, opened_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_HANDOVER', ?, ?, ?, ?, ?, '0.00', '0.00', '0.00', '0.00', '0.00', 0, '', 'demo@powersoft.app', ?)`
+            )
+            .run(
+              sid,
+              companyId,
+              branch.id,
+              wh.id,
+              s.terminalId,
+              s.terminalName,
+              hashPassword(s.code),
+              s.cashier.id,
+              s.cashier.fullName,
+              sNo,
+              s.allowCredit,
+              s.allowEditVoid,
+              s.maxDiscountPct,
+              s.openingCash,
+              s.openingCash,
+              now
+            );
+        }
+      }
+    }
   }
 
   ensureDemoWorkspace(): { companyId: string; demoEmail: string } {
@@ -353,6 +533,7 @@ export class ErpService {
       .get() as { id: string } | undefined;
 
     if (existing) {
+      this.ensureDemoStaffSeeded(existing.id);
       return { companyId: existing.id, demoEmail: 'demo@powersoft.app' };
     }
 
@@ -517,6 +698,8 @@ export class ErpService {
         ],
       });
 
+      this.ensureDemoStaffSeeded(companyId);
+
       this.appendAudit(companyId, 'system', 'SEED_DEMO', 'COMPANY', companyId, 'Initialized isolated demo company & sample transactions');
       return { companyId, demoEmail: 'demo@powersoft.app' };
     });
@@ -531,10 +714,18 @@ export class ErpService {
     full_name: string;
     email: string;
     password: string;
+    manager_pin?: string;
     opening_cash?: string;
-  }): { company: Company; user: { id: string; email: string; full_name: string; role: UserRole; company_id: string } } {
+  }): {
+    company: Company;
+    user: { id: string; email: string; full_name: string; role: UserRole; company_id: string; can_void_invoice: boolean; can_edit_invoice: boolean };
+  } {
     if (!input.email.includes('@') || input.password.length < 6) {
       throw new Error('Valid email and password (min 6 chars) are required');
+    }
+    const cleanPin = (input.manager_pin ?? '1234').trim();
+    if (!/^\d{4,8}$/.test(cleanPin)) {
+      throw new Error('Manager PIN must be 4 to 8 digits');
     }
 
     return this.withTx(() => {
@@ -551,6 +742,7 @@ export class ErpService {
         ownerEmail: input.email.trim().toLowerCase(),
         ownerName: input.full_name.trim(),
         ownerPassword: input.password,
+        ownerPin: cleanPin,
       });
 
       const opening = d(input.opening_cash || '0');
@@ -581,20 +773,31 @@ export class ErpService {
           full_name: input.full_name.trim(),
           role: 'OWNER',
           company_id: companyId,
+          can_void_invoice: true,
+          can_edit_invoice: true,
         },
       };
     });
   }
 
   authenticateUser(email: string, password: string, companyId?: string): {
-    user: { id: string; email: string; full_name: string; role: UserRole; company_id: string };
+    user: { id: string; email: string; full_name: string; role: UserRole; company_id: string; can_void_invoice: boolean; can_edit_invoice: boolean };
     company: Company;
   } {
     const query = companyId
       ? this.db.prepare('SELECT * FROM users WHERE email = ? AND company_id = ? AND is_active = 1 LIMIT 1')
       : this.db.prepare('SELECT * FROM users WHERE email = ? AND is_active = 1 LIMIT 1');
     const userRow = (companyId ? query.get(email.trim().toLowerCase(), companyId) : query.get(email.trim().toLowerCase())) as
-      | { id: string; company_id: string; email: string; full_name: string; role: UserRole; password_hash: string }
+      | {
+          id: string;
+          company_id: string;
+          email: string;
+          full_name: string;
+          role: UserRole;
+          password_hash: string;
+          can_void_invoice: number;
+          can_edit_invoice: number;
+        }
       | undefined;
 
     if (!userRow || !verifyPassword(password, userRow.password_hash)) {
@@ -608,9 +811,393 @@ export class ErpService {
         full_name: userRow.full_name,
         role: userRow.role,
         company_id: userRow.company_id,
+        can_void_invoice: userRow.role === 'OWNER' || userRow.role === 'ACCOUNTANT' ? true : Boolean(userRow.can_void_invoice),
+        can_edit_invoice: userRow.role === 'OWNER' || userRow.role === 'ACCOUNTANT' ? true : Boolean(userRow.can_edit_invoice),
       },
       company,
     };
+  }
+
+  listPublicCashierDirectory(): CashierDirectoryItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT u.id, u.company_id, u.full_name, u.can_void_invoice, u.can_edit_invoice,
+                c.name_ar AS company_name_ar, c.name_en AS company_name_en, c.base_currency, c.is_demo
+         FROM users u
+         JOIN companies c ON c.id = u.company_id
+         WHERE u.role = 'CASHIER' AND u.is_active = 1
+         ORDER BY c.is_demo DESC, u.created_at ASC`
+      )
+      .all() as Array<{
+      id: string;
+      company_id: string;
+      full_name: string;
+      can_void_invoice: number;
+      can_edit_invoice: number;
+      company_name_ar: string;
+      company_name_en: string;
+      base_currency: string;
+      is_demo: number;
+    }>;
+
+    return rows.map((r) => ({
+      id: r.id,
+      company_id: r.company_id,
+      full_name: r.full_name,
+      company_name_ar: r.company_name_ar,
+      company_name_en: r.company_name_en,
+      base_currency: r.base_currency,
+      is_demo: Boolean(r.is_demo),
+      can_void_invoice: Boolean(r.can_void_invoice),
+      can_edit_invoice: Boolean(r.can_edit_invoice),
+    }));
+  }
+
+  authenticateCashierByPin(cashierId: string, pin: string): {
+    user: { id: string; email: string; full_name: string; role: UserRole; company_id: string; can_void_invoice: boolean; can_edit_invoice: boolean };
+    company: Company;
+  } {
+    const row = this.db
+      .prepare("SELECT * FROM users WHERE id = ? AND role = 'CASHIER' AND is_active = 1 LIMIT 1")
+      .get(cashierId) as
+      | {
+          id: string;
+          company_id: string;
+          email: string;
+          full_name: string;
+          role: UserRole;
+          pin_hash: string | null;
+          can_void_invoice: number;
+          can_edit_invoice: number;
+        }
+      | undefined;
+
+    if (!row || !row.pin_hash || !verifyPassword(pin.trim(), row.pin_hash)) {
+      throw new Error('Invalid cashier credentials or PIN');
+    }
+
+    const company = this.getCompany(row.company_id)!;
+    this.appendAudit(row.company_id, row.email, 'CASHIER_LOGIN', 'USER', row.id, `Cashier ${row.full_name} signed into POS terminal`, {
+      cashierId: row.id,
+    });
+
+    return {
+      user: {
+        id: row.id,
+        email: row.email,
+        full_name: row.full_name,
+        role: row.role,
+        company_id: row.company_id,
+        can_void_invoice: Boolean(row.can_void_invoice),
+        can_edit_invoice: Boolean(row.can_edit_invoice),
+      },
+      company,
+    };
+  }
+
+  private findShiftByAccessCodeInternal(
+    code: string,
+    statuses: Array<'PENDING_HANDOVER' | 'ACTIVE' | 'CLOSED_PENDING_AUDIT' | 'AUDITED_POSTED'>,
+    companyId?: string
+  ): { id: string; company_id: string; cashier_id: string; status: string; terminal_id: string; session_no: string } | null {
+    const placeholders = statuses.map(() => '?').join(',');
+    const rows = (
+      companyId
+        ? this.db
+            .prepare(
+              `SELECT id, company_id, cashier_id, status, terminal_id, session_no, shift_access_code_hash
+               FROM cash_register_sessions
+               WHERE company_id = ? AND shift_access_code_hash IS NOT NULL AND status IN (${placeholders})`
+            )
+            .all(companyId, ...statuses)
+        : this.db
+            .prepare(
+              `SELECT id, company_id, cashier_id, status, terminal_id, session_no, shift_access_code_hash
+               FROM cash_register_sessions
+               WHERE shift_access_code_hash IS NOT NULL AND status IN (${placeholders})`
+            )
+            .all(...statuses)
+    ) as Array<{
+      id: string;
+      company_id: string;
+      cashier_id: string;
+      status: string;
+      terminal_id: string;
+      session_no: string;
+      shift_access_code_hash: string | null;
+    }>;
+
+    const matched = rows.find((r) => r.shift_access_code_hash && verifyPassword(code, r.shift_access_code_hash));
+    if (!matched) return null;
+    return {
+      id: matched.id,
+      company_id: matched.company_id,
+      cashier_id: matched.cashier_id,
+      status: matched.status,
+      terminal_id: matched.terminal_id,
+      session_no: matched.session_no,
+    };
+  }
+
+  authenticateByShiftAccessCode(
+    shiftAccessCode: string,
+    companyId?: string
+  ): {
+    user: {
+      id: string;
+      email: string;
+      full_name: string;
+      role: UserRole;
+      company_id: string;
+      can_void_invoice: boolean;
+      can_edit_invoice: boolean;
+      shift_id: string;
+      terminal_id: string;
+    };
+    company: Company;
+    session: CashRegisterSession;
+  } {
+    const cleanCode = shiftAccessCode.trim();
+    if (!cleanCode || cleanCode.length < 4) {
+      throw new Error('Shift Access Code must be at least 4 characters');
+    }
+
+    return this.withTx(() => {
+      const openMatch = this.findShiftByAccessCodeInternal(cleanCode, ['PENDING_HANDOVER', 'ACTIVE'], companyId);
+      if (!openMatch) {
+        const closedMatch = this.findShiftByAccessCodeInternal(cleanCode, ['CLOSED_PENDING_AUDIT', 'AUDITED_POSTED'], companyId);
+        if (closedMatch) {
+          throw new Error(`Shift ${closedMatch.session_no} has already been closed and submitted for audit`);
+        }
+        throw new Error('Invalid Shift Access Code');
+      }
+
+      const userRow = this.db
+        .prepare("SELECT * FROM users WHERE company_id = ? AND id = ? AND role = 'CASHIER' AND is_active = 1 LIMIT 1")
+        .get(openMatch.company_id, openMatch.cashier_id) as
+        | {
+            id: string;
+            company_id: string;
+            email: string;
+            full_name: string;
+            role: UserRole;
+            can_void_invoice: number;
+            can_edit_invoice: number;
+          }
+        | undefined;
+      if (!userRow) {
+        throw new Error('Assigned cashier account is inactive or missing');
+      }
+
+      if (openMatch.status === 'PENDING_HANDOVER') {
+        const now = new Date().toISOString();
+        this.db
+          .prepare("UPDATE cash_register_sessions SET status = 'ACTIVE', opened_at = ? WHERE company_id = ? AND id = ?")
+          .run(now, openMatch.company_id, openMatch.id);
+        this.appendAudit(
+          openMatch.company_id,
+          userRow.email,
+          'ACTIVATE_SHIFT_BY_CODE',
+          'CASH_SESSION',
+          openMatch.id,
+          `Cashier ${userRow.full_name} unlocked shift ${openMatch.session_no} on ${openMatch.terminal_id} using Shift Access Code`,
+          { sessionId: openMatch.id, terminalId: openMatch.terminal_id, cashierId: userRow.id }
+        );
+      } else {
+        this.appendAudit(
+          openMatch.company_id,
+          userRow.email,
+          'SHIFT_LOGIN',
+          'CASH_SESSION',
+          openMatch.id,
+          `Cashier ${userRow.full_name} resumed active shift ${openMatch.session_no} on ${openMatch.terminal_id}`,
+          { sessionId: openMatch.id, terminalId: openMatch.terminal_id, cashierId: userRow.id }
+        );
+      }
+
+      const company = this.getCompany(openMatch.company_id)!;
+      const session = this.redactSessionForCashier(
+        this.listCashSessions(openMatch.company_id).find((s) => s.id === openMatch.id)!
+      );
+
+      return {
+        user: {
+          id: userRow.id,
+          email: userRow.email,
+          full_name: userRow.full_name,
+          role: userRow.role,
+          company_id: userRow.company_id,
+          can_void_invoice: Boolean(userRow.can_void_invoice) || session.allow_invoice_edit_void,
+          can_edit_invoice: Boolean(userRow.can_edit_invoice) || session.allow_invoice_edit_void,
+          shift_id: session.id,
+          terminal_id: session.terminal_id,
+        },
+        company,
+        session,
+      };
+    });
+  }
+
+  authenticateManagerByPin(companyId: string, pin: string, email?: string): {
+    user: { id: string; email: string; full_name: string; role: UserRole; company_id: string; can_void_invoice: boolean; can_edit_invoice: boolean };
+    company: Company;
+  } {
+    const rows = (
+      email && email.trim()
+        ? this.db
+            .prepare("SELECT * FROM users WHERE company_id = ? AND email = ? AND role IN ('OWNER','ACCOUNTANT') AND is_active = 1")
+            .all(companyId, email.trim().toLowerCase())
+        : this.db
+            .prepare("SELECT * FROM users WHERE company_id = ? AND role IN ('OWNER','ACCOUNTANT') AND is_active = 1")
+            .all(companyId)
+    ) as Array<{
+      id: string;
+      company_id: string;
+      email: string;
+      full_name: string;
+      role: UserRole;
+      pin_hash: string | null;
+    }>;
+
+    const matched = rows.find((r) => r.pin_hash && verifyPassword(pin.trim(), r.pin_hash));
+    if (!matched) {
+      throw new Error('Invalid Manager PIN');
+    }
+
+    const company = this.getCompany(matched.company_id)!;
+    return {
+      user: {
+        id: matched.id,
+        email: matched.email,
+        full_name: matched.full_name,
+        role: matched.role,
+        company_id: matched.company_id,
+        can_void_invoice: true,
+        can_edit_invoice: true,
+      },
+      company,
+    };
+  }
+
+  private verifyCompanyManagerPin(companyId: string, pin: string): { id: string; email: string; full_name: string } | null {
+    const owners = this.db
+      .prepare("SELECT id, email, full_name, pin_hash FROM users WHERE company_id = ? AND role IN ('OWNER','ACCOUNTANT') AND is_active = 1")
+      .all(companyId) as Array<{ id: string; email: string; full_name: string; pin_hash: string | null }>;
+    const matched = owners.find((o) => o.pin_hash && verifyPassword(pin.trim(), o.pin_hash));
+    return matched ? { id: matched.id, email: matched.email, full_name: matched.full_name } : null;
+  }
+
+  listStaffMembers(companyId: string): StaffMember[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, company_id, email, full_name, role, can_void_invoice, can_edit_invoice, is_active, created_at
+         FROM users WHERE company_id = ? ORDER BY created_at ASC`
+      )
+      .all(companyId) as Array<{
+      id: string;
+      company_id: string;
+      email: string;
+      full_name: string;
+      role: UserRole;
+      can_void_invoice: number;
+      can_edit_invoice: number;
+      is_active: number;
+      created_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      ...r,
+      can_void_invoice: Boolean(r.can_void_invoice),
+      can_edit_invoice: Boolean(r.can_edit_invoice),
+      is_active: Boolean(r.is_active),
+    }));
+  }
+
+  createCashier(
+    companyId: string,
+    actorEmail: string,
+    input: { full_name: string; email?: string; pin: string; can_void_invoice?: boolean; can_edit_invoice?: boolean }
+  ): StaffMember {
+    return this.withTx(() => {
+      const fullName = input.full_name.trim();
+      const pin = input.pin.trim();
+      if (!fullName) throw new Error('Cashier full name is required');
+      if (!/^\d{4,8}$/.test(pin)) throw new Error('Cashier PIN must be 4 to 8 numeric digits');
+      const id = newId();
+      const email = (input.email?.trim() || `cashier-${id.slice(0, 6)}@pos.local`).toLowerCase();
+      const now = new Date().toISOString();
+
+      this.db
+        .prepare(
+          `INSERT INTO users (
+            id, company_id, email, full_name, role, password_hash, pin_hash,
+            can_void_invoice, can_edit_invoice, preferred_lang, is_active, created_at
+          ) VALUES (?, ?, ?, ?, 'CASHIER', ?, ?, ?, ?, 'ar', 1, ?)`
+        )
+        .run(
+          id,
+          companyId,
+          email,
+          fullName,
+          hashPassword(`Cashier#${id}`),
+          hashPassword(pin),
+          input.can_void_invoice ? 1 : 0,
+          input.can_edit_invoice ? 1 : 0,
+          now
+        );
+
+      this.appendAudit(companyId, actorEmail, 'CREATE_CASHIER', 'USER', id, `Created cashier ${fullName} (void=${Boolean(input.can_void_invoice)}, edit=${Boolean(input.can_edit_invoice)})`, {
+        cashierId: id,
+      });
+      return this.listStaffMembers(companyId).find((s) => s.id === id)!;
+    });
+  }
+
+  updateCashier(
+    companyId: string,
+    actorEmail: string,
+    cashierId: string,
+    input: { full_name?: string; pin?: string; can_void_invoice?: boolean; can_edit_invoice?: boolean; is_active?: boolean }
+  ): StaffMember {
+    return this.withTx(() => {
+      const existing = this.db
+        .prepare("SELECT * FROM users WHERE company_id = ? AND id = ? AND role = 'CASHIER'")
+        .get(companyId, cashierId) as { id: string; full_name: string; can_void_invoice: number; can_edit_invoice: number; is_active: number } | undefined;
+      if (!existing) throw new Error('Cashier not found');
+
+      if (input.pin !== undefined && input.pin.trim() !== '') {
+        if (!/^\d{4,8}$/.test(input.pin.trim())) throw new Error('PIN must be 4 to 8 digits');
+        this.db.prepare('UPDATE users SET pin_hash = ? WHERE id = ?').run(hashPassword(input.pin.trim()), cashierId);
+      }
+
+      const nextName = input.full_name?.trim() || existing.full_name;
+      const nextVoid = input.can_void_invoice !== undefined ? (input.can_void_invoice ? 1 : 0) : existing.can_void_invoice;
+      const nextEdit = input.can_edit_invoice !== undefined ? (input.can_edit_invoice ? 1 : 0) : existing.can_edit_invoice;
+      const nextActive = input.is_active !== undefined ? (input.is_active ? 1 : 0) : existing.is_active;
+
+      this.db
+        .prepare('UPDATE users SET full_name = ?, can_void_invoice = ?, can_edit_invoice = ?, is_active = ? WHERE id = ?')
+        .run(nextName, nextVoid, nextEdit, nextActive, cashierId);
+
+      this.appendAudit(
+        companyId,
+        actorEmail,
+        'UPDATE_CASHIER',
+        'USER',
+        cashierId,
+        `Updated cashier ${nextName} permissions (void=${Boolean(nextVoid)}, edit=${Boolean(nextEdit)}, active=${Boolean(nextActive)})`,
+        { cashierId }
+      );
+      return this.listStaffMembers(companyId).find((s) => s.id === cashierId)!;
+    });
+  }
+
+  updateManagerPin(companyId: string, userId: string, actorEmail: string, newPin: string): { ok: true } {
+    const clean = newPin.trim();
+    if (!/^\d{4,8}$/.test(clean)) throw new Error('Manager PIN must be 4 to 8 numeric digits');
+    this.db.prepare('UPDATE users SET pin_hash = ? WHERE company_id = ? AND id = ?').run(hashPassword(clean), companyId, userId);
+    this.appendAudit(companyId, actorEmail, 'UPDATE_MANAGER_PIN', 'USER', userId, 'Updated Manager override PIN');
+    return { ok: true };
   }
 
   listCompanies(): Array<Pick<Company, 'id' | 'name_ar' | 'name_en' | 'base_currency' | 'is_demo'>> {
@@ -627,7 +1214,20 @@ export class ErpService {
     return row ? { ...row, is_demo: Boolean(row.is_demo) } : null;
   }
 
-  getWorkspaceBootstrap(companyId: string) {
+  redactSessionForCashier(session: CashRegisterSession): CashRegisterSession {
+    return {
+      ...session,
+      expected_cash_base: '0.00',
+      cash_variance_base: '0.00',
+      total_cash_sales_base: '0.00',
+      total_credit_sales_base: '0.00',
+      total_card_bank_sales_base: '0.00',
+      total_returns_base: '0.00',
+      blind_mode: true,
+    };
+  }
+
+  getWorkspaceBootstrap(companyId: string, actor?: { userId: string; role: UserRole; shiftId?: string }) {
     const company = this.getCompany(companyId);
     if (!company) throw new Error('Company not found');
     const branches = this.db.prepare('SELECT * FROM branches WHERE company_id = ? ORDER BY code').all(companyId) as unknown as Branch[];
@@ -638,14 +1238,71 @@ export class ErpService {
     const defaultWhId = warehouses.find((w) => w.is_default)?.id ?? warehouses[0]?.id ?? '';
     const products = this.listProducts(companyId, defaultWhId);
     const parties = this.listParties(companyId);
+    const allSales = this.listSales(companyId);
+
+    // Strict role-scoped data isolation & Blind Shift Closing privacy for Cashiers
+    if (actor?.role === 'CASHIER') {
+      const rawSessions = actor.shiftId
+        ? this.listCashSessions(companyId).filter((s) => s.id === actor.shiftId && s.cashier_id === actor.userId)
+        : this.listCashSessions(companyId, actor.userId);
+      const sessions = rawSessions.map((s) => this.redactSessionForCashier(s));
+      const cashierSales = actor.shiftId
+        ? allSales.filter((s) => s.session_id === actor.shiftId)
+        : allSales.filter((s) => s.cashier_id === actor.userId || rawSessions.some((sh) => sh.id === s.session_id));
+      return {
+        company,
+        branches,
+        warehouses,
+        currencies,
+        products,
+        parties: parties.filter((p) => p.party_type === 'CUSTOMER'),
+        accounts: [],
+        sales: cashierSales,
+        purchases: [],
+        payments: [],
+        expenses: [],
+        journals: [],
+        movements: [],
+        auditLogs: [],
+        sessions,
+        staff: [],
+        statements: {
+          trial_balance: [],
+          income_statement: {
+            revenue_base: '0.00',
+            cogs_base: '0.00',
+            gross_profit_base: '0.00',
+            expenses_base: '0.00',
+            fx_net_base: '0.00',
+            net_income_base: '0.00',
+          },
+          balance_sheet: {
+            assets_base: '0.00',
+            liabilities_base: '0.00',
+            equity_base: '0.00',
+            net_income_base: '0.00',
+            liabilities_plus_equity_base: '0.00',
+            is_balanced: true,
+            delta_base: '0.00',
+          },
+        },
+        storageAdapter: {
+          engine: 'SQLite 3 (Cashier POS Terminal Scope)',
+          pgMigrationDir: 'db/postgres/migrations/',
+          immutabilityTriggersActive: true,
+        },
+      };
+    }
+
     const accounts = this.listAccountsWithBalances(companyId);
-    const sales = this.listSales(companyId);
     const purchases = this.listPurchases(companyId);
     const payments = this.listPayments(companyId);
     const expenses = this.listExpenses(companyId);
     const journals = this.listJournalEntries(companyId);
     const movements = this.listStockMovements(companyId);
     const auditLogs = this.listAuditLogs(companyId);
+    const sessions = this.listCashSessions(companyId);
+    const staff = this.listStaffMembers(companyId);
     const statements = this.getFinancialStatements(companyId);
 
     return {
@@ -656,13 +1313,15 @@ export class ErpService {
       products,
       parties,
       accounts,
-      sales,
+      sales: allSales,
       purchases,
       payments,
       expenses,
       journals,
       movements,
       auditLogs,
+      sessions,
+      staff,
       statements,
       storageAdapter: {
         engine: 'SQLite 3 (Local Persistent ACID Adapter)',
@@ -1013,8 +1672,13 @@ export class ErpService {
     });
   }
 
-  createSale(companyId: string, actorEmail: string, input: Parameters<ErpService['createSaleInternal']>[2]): SalesInvoice {
-    return this.withTx(() => this.createSaleInternal(companyId, actorEmail, input));
+  createSale(
+    companyId: string,
+    actorEmail: string,
+    input: Parameters<ErpService['createSaleInternal']>[2],
+    actorContext?: { userId: string; fullName: string; role: UserRole; shiftId?: string; terminalId?: string }
+  ): SalesInvoice {
+    return this.withTx(() => this.createSaleInternal(companyId, actorEmail, input, actorContext));
   }
 
   private createSaleInternal(
@@ -1023,6 +1687,8 @@ export class ErpService {
     input: {
       branch_id?: string;
       warehouse_id?: string;
+      session_id?: string | null;
+      terminal_id?: string | null;
       customer_id?: string | null;
       doc_type: 'SALE' | 'RETURN';
       original_invoice_id?: string | null;
@@ -1033,7 +1699,8 @@ export class ErpService {
       offline_ref?: string | null;
       idempotency_key: string;
       lines: InvoiceLineInput[];
-    }
+    },
+    actorContext?: { userId: string; fullName: string; role: UserRole; shiftId?: string; terminalId?: string }
   ): SalesInvoice {
     // Idempotency check
     const existingIdem = this.db
@@ -1047,12 +1714,129 @@ export class ErpService {
     const company = this.getCompany(companyId)!;
     const branchId =
       input.branch_id || (this.db.prepare('SELECT id FROM branches WHERE company_id = ? LIMIT 1').get(companyId) as { id: string }).id;
-    const warehouseId =
+    let warehouseId =
       input.warehouse_id ||
       (this.db.prepare('SELECT id FROM warehouses WHERE company_id = ? ORDER BY is_default DESC LIMIT 1').get(companyId) as { id: string }).id;
     const currencyCode = input.currency_code || company.base_currency;
     const fxRate = input.exchange_rate || this.getCurrencyRate(companyId, currencyCode);
     const now = new Date().toISOString();
+
+    // Active Shift / Session resolution & enforcement
+    let resolvedSessionId: string | null = input.session_id ?? actorContext?.shiftId ?? null;
+    let resolvedTerminalId: string | null = input.terminal_id ?? actorContext?.terminalId ?? null;
+    let activeShiftPolicy: { allowCreditSales: boolean; maxDiscountPct: string } | null = null;
+
+    const actorUserRow = actorContext
+      ? { id: actorContext.userId, full_name: actorContext.fullName, role: actorContext.role }
+      : ((this.db
+          .prepare('SELECT id, full_name, role FROM users WHERE company_id = ? AND email = ? LIMIT 1')
+          .get(companyId, actorEmail.toLowerCase()) as { id: string; full_name: string; role: UserRole } | undefined) ?? null);
+
+    if (actorUserRow) {
+      if (resolvedSessionId) {
+        const sess = this.db
+          .prepare(
+            `SELECT id, cashier_id, warehouse_id, terminal_id, status, allow_credit_sales, max_discount_pct
+             FROM cash_register_sessions WHERE company_id = ? AND id = ?`
+          )
+          .get(companyId, resolvedSessionId) as
+          | {
+              id: string;
+              cashier_id: string;
+              warehouse_id: string;
+              terminal_id: string;
+              status: string;
+              allow_credit_sales: number;
+              max_discount_pct: string;
+            }
+          | undefined;
+        if (!sess) throw new Error('Selected shift session not found');
+        if (actorUserRow.role === 'CASHIER' && sess.cashier_id !== actorUserRow.id) {
+          throw new Error('Forbidden: session belongs to another cashier');
+        }
+        if (actorUserRow.role === 'CASHIER' && actorContext?.shiftId && sess.id !== actorContext.shiftId) {
+          throw new Error('Forbidden: terminal session is locked to another shift');
+        }
+        if (sess.status !== 'ACTIVE' && !input.offline_ref) {
+          throw new Error('Shift session is already closed or not active');
+        }
+        resolvedTerminalId = sess.terminal_id || resolvedTerminalId;
+        activeShiftPolicy = {
+          allowCreditSales: Boolean(sess.allow_credit_sales),
+          maxDiscountPct: sess.max_discount_pct || '100.00',
+        };
+        if (!input.warehouse_id && sess.warehouse_id) {
+          warehouseId = sess.warehouse_id;
+        }
+      } else {
+        const openSess = this.db
+          .prepare(
+            `SELECT id, warehouse_id, terminal_id, allow_credit_sales, max_discount_pct
+             FROM cash_register_sessions WHERE company_id = ? AND cashier_id = ? AND status = 'ACTIVE' LIMIT 1`
+          )
+          .get(companyId, actorUserRow.id) as
+          | { id: string; warehouse_id: string; terminal_id: string; allow_credit_sales: number; max_discount_pct: string }
+          | undefined;
+        if (openSess) {
+          resolvedSessionId = openSess.id;
+          resolvedTerminalId = openSess.terminal_id;
+          activeShiftPolicy = {
+            allowCreditSales: Boolean(openSess.allow_credit_sales),
+            maxDiscountPct: openSess.max_discount_pct || '100.00',
+          };
+        } else if (actorUserRow.role === 'CASHIER' && !input.offline_ref) {
+          throw new Error('An active cashier shift session is required before POS checkout');
+        }
+      }
+    }
+
+    let effectiveCustomerId = input.customer_id ?? null;
+
+    if (input.doc_type === 'RETURN') {
+      if (input.original_invoice_id) {
+        const origInv = this.db
+          .prepare("SELECT id, doc_type, customer_id, status FROM sales_invoices WHERE company_id = ? AND id = ?")
+          .get(companyId, input.original_invoice_id) as { id: string; doc_type: string; customer_id: string | null; status: string } | undefined;
+        if (!origInv || origInv.doc_type !== 'SALE' || origInv.status === 'VOIDED') {
+          throw new Error('Original sales invoice not found');
+        }
+        if (!effectiveCustomerId && origInv.customer_id) {
+          effectiveCustomerId = origInv.customer_id;
+        }
+        const origLines = this.db
+          .prepare('SELECT product_id, qty FROM sales_invoice_lines WHERE company_id = ? AND invoice_id = ?')
+          .all(companyId, origInv.id) as Array<{ product_id: string; qty: string }>;
+        const priorReturnLines = this.db
+          .prepare(
+            `SELECT sil.product_id, sil.qty
+             FROM sales_invoice_lines sil
+             JOIN sales_invoices si ON si.id = sil.invoice_id
+             WHERE si.company_id = ? AND si.doc_type = 'RETURN' AND si.status != 'VOIDED' AND si.original_invoice_id = ?`
+          )
+          .all(companyId, origInv.id) as Array<{ product_id: string; qty: string }>;
+        const allowance = calculateRemainingReturnQuantities(origLines, priorReturnLines);
+        validateReturnQuantities(input.lines, allowance);
+      } else {
+        const allSaleLines = this.db
+          .prepare(
+            `SELECT sil.product_id, sil.qty
+             FROM sales_invoice_lines sil
+             JOIN sales_invoices si ON si.id = sil.invoice_id
+             WHERE si.company_id = ? AND si.doc_type = 'SALE' AND si.status != 'VOIDED'`
+          )
+          .all(companyId) as Array<{ product_id: string; qty: string }>;
+        const allReturnLines = this.db
+          .prepare(
+            `SELECT sil.product_id, sil.qty
+             FROM sales_invoice_lines sil
+             JOIN sales_invoices si ON si.id = sil.invoice_id
+             WHERE si.company_id = ? AND si.doc_type = 'RETURN' AND si.status != 'VOIDED'`
+          )
+          .all(companyId) as Array<{ product_id: string; qty: string }>;
+        const allowance = calculateRemainingReturnQuantities(allSaleLines, allReturnLines);
+        validateReturnQuantities(input.lines, allowance);
+      }
+    }
 
     let subtotalTx = d(0);
     let discountTx = d(0);
@@ -1131,17 +1915,31 @@ export class ErpService {
     const paidTx = requestedPaid.gt(totalTx) ? totalTx : requestedPaid;
     const unpaidTx = totalTx.sub(paidTx);
 
-    if (unpaidTx.gt(0) && !input.customer_id) {
-      throw new Error('Customer selection is required for credit / unpaid invoices');
-    }
+    validatePosCheckoutGuards({
+      enforceOpenShift: false, // already validated above per role/offline
+      hasOpenShift: Boolean(resolvedSessionId),
+      lineCount: input.lines.length,
+      docType: input.doc_type,
+      paymentMethod: input.payment_method,
+      totalTx: totalTx.toFixed(2),
+      paidTx: paidTx.toFixed(2),
+      customerId: effectiveCustomerId,
+      allowCreditSales: activeShiftPolicy?.allowCreditSales,
+      maxDiscountPct: input.doc_type === 'SALE' ? activeShiftPolicy?.maxDiscountPct : undefined,
+      lines: preparedLines.map((l) => ({
+        qty: l.qty,
+        unit_price: l.unitPriceTx,
+        discount_amount: l.discountTx,
+      })),
+    });
 
     const paidBase = paidTx.mul(d(fxRate)).toDecimalPlaces(2);
     const unpaidBase = totalBase.sub(paidBase);
 
-    if (input.customer_id && unpaidBase.gt(0) && input.doc_type === 'SALE') {
+    if (effectiveCustomerId && unpaidBase.gt(0) && input.doc_type === 'SALE') {
       const cust = this.db
         .prepare('SELECT credit_limit, balance_base FROM parties WHERE company_id = ? AND id = ? AND party_type = ?')
-        .get(companyId, input.customer_id, 'CUSTOMER') as { credit_limit: string; balance_base: string } | undefined;
+        .get(companyId, effectiveCustomerId, 'CUSTOMER') as { credit_limit: string; balance_base: string } | undefined;
       if (!cust) throw new Error('Customer not found');
       const limit = d(cust.credit_limit);
       if (limit.gt(0) && d(cust.balance_base).add(unpaidBase).gt(limit) && !input.offline_ref) {
@@ -1165,7 +1963,7 @@ export class ErpService {
         journalLines.push({ accountId: cashAcc.id, currencyCode, exchangeRate: fxRate, debitTx: paidTx.toFixed(2), creditTx: '0.00', debitBase: paidBase.toFixed(2), creditBase: '0.00', memo: invoiceNo });
       }
       if (unpaidBase.gt(0)) {
-        journalLines.push({ accountId: arAcc.id, partyType: 'CUSTOMER', partyId: input.customer_id!, currencyCode, exchangeRate: fxRate, debitTx: unpaidTx.toFixed(2), creditTx: '0.00', debitBase: unpaidBase.toFixed(2), creditBase: '0.00', memo: invoiceNo });
+        journalLines.push({ accountId: arAcc.id, partyType: 'CUSTOMER', partyId: effectiveCustomerId!, currencyCode, exchangeRate: fxRate, debitTx: unpaidTx.toFixed(2), creditTx: '0.00', debitBase: unpaidBase.toFixed(2), creditBase: '0.00', memo: invoiceNo });
       }
       journalLines.push({ accountId: revAcc.id, currencyCode, exchangeRate: fxRate, debitTx: '0.00', creditTx: subtotalTx.toFixed(2), debitBase: '0.00', creditBase: netBase.toFixed(2), memo: invoiceNo });
       if (taxBase.gt(0)) {
@@ -1185,7 +1983,7 @@ export class ErpService {
         journalLines.push({ accountId: cashAcc.id, currencyCode, exchangeRate: fxRate, debitTx: '0.00', creditTx: paidTx.toFixed(2), debitBase: '0.00', creditBase: paidBase.toFixed(2), memo: invoiceNo });
       }
       if (unpaidBase.gt(0)) {
-        journalLines.push({ accountId: arAcc.id, partyType: 'CUSTOMER', partyId: input.customer_id!, currencyCode, exchangeRate: fxRate, debitTx: '0.00', creditTx: unpaidTx.toFixed(2), debitBase: '0.00', creditBase: unpaidBase.toFixed(2), memo: invoiceNo });
+        journalLines.push({ accountId: arAcc.id, partyType: 'CUSTOMER', partyId: effectiveCustomerId!, currencyCode, exchangeRate: fxRate, debitTx: '0.00', creditTx: unpaidTx.toFixed(2), debitBase: '0.00', creditBase: unpaidBase.toFixed(2), memo: invoiceNo });
       }
       if (totalCogsBase.gt(0)) {
         journalLines.push({ accountId: invAcc.id, currencyCode: company.base_currency, exchangeRate: '1.0000', debitTx: totalCogsBase.toFixed(2), creditTx: '0.00', debitBase: totalCogsBase.toFixed(2), creditBase: '0.00', memo: `${invoiceNo} Return Stock` });
@@ -1205,20 +2003,25 @@ export class ErpService {
     this.db
       .prepare(
         `INSERT INTO sales_invoices (
-          id, company_id, branch_id, warehouse_id, invoice_no, doc_type, original_invoice_id,
+          id, company_id, branch_id, warehouse_id, session_id, terminal_id, cashier_id, cashier_name,
+          invoice_no, doc_type, original_invoice_id,
           customer_id, currency_code, exchange_rate, price_tax_mode, subtotal_tx, discount_tx, tax_tx,
           total_tx, total_base, paid_tx, payment_method, status, journal_entry_id, offline_ref, idempotency_key, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'POSTED', ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'POSTED', ?, ?, ?, ?)`
       )
       .run(
         invoiceId,
         companyId,
         branchId,
         warehouseId,
+        resolvedSessionId,
+        resolvedTerminalId,
+        actorUserRow?.id ?? null,
+        actorUserRow?.full_name ?? actorEmail,
         invoiceNo,
         input.doc_type,
         input.original_invoice_id ?? null,
-        input.customer_id ?? null,
+        effectiveCustomerId,
         currencyCode,
         fxRate,
         company.price_tax_mode,
@@ -1276,12 +2079,12 @@ export class ErpService {
         );
     }
 
-    if (input.customer_id && unpaidBase.gt(0)) {
+    if (effectiveCustomerId && unpaidBase.gt(0)) {
       const deltaAr = input.doc_type === 'SALE' ? unpaidBase : unpaidBase.neg();
-      const cust = this.db.prepare('SELECT balance_base FROM parties WHERE id = ?').get(input.customer_id) as { balance_base: string };
+      const cust = this.db.prepare('SELECT balance_base FROM parties WHERE id = ?').get(effectiveCustomerId) as { balance_base: string };
       this.db
         .prepare('UPDATE parties SET balance_base = ? WHERE id = ?')
-        .run(d(cust.balance_base).add(deltaAr).toFixed(2), input.customer_id);
+        .run(d(cust.balance_base).add(deltaAr).toFixed(2), effectiveCustomerId);
     }
 
     this.db
@@ -1291,7 +2094,15 @@ export class ErpService {
       )
       .run(companyId, input.idempotency_key, input.doc_type, invoiceId, JSON.stringify({ invoiceId, invoiceNo }), now);
 
-    this.appendAudit(companyId, actorEmail, `POST_${input.doc_type}`, 'SALES_INVOICE', invoiceId, `Posted ${invoiceNo} (${totalTx.toFixed(2)} ${currencyCode})`);
+    this.appendAudit(
+      companyId,
+      actorEmail,
+      `POST_${input.doc_type}`,
+      'SALES_INVOICE',
+      invoiceId,
+      `Posted ${invoiceNo} (${totalTx.toFixed(2)} ${currencyCode})`,
+      { sessionId: resolvedSessionId, terminalId: resolvedTerminalId, cashierId: actorUserRow?.id ?? null }
+    );
     return this.listSales(companyId).find((s) => s.id === invoiceId)!;
   }
 
@@ -1332,6 +2143,49 @@ export class ErpService {
     const currencyCode = input.currency_code || company.base_currency;
     const fxRate = input.exchange_rate || this.getCurrencyRate(companyId, currencyCode);
     const now = new Date().toISOString();
+
+    if (input.doc_type === 'RETURN') {
+      if (input.original_invoice_id) {
+        const origPur = this.db
+          .prepare('SELECT id, doc_type FROM purchase_invoices WHERE company_id = ? AND id = ?')
+          .get(companyId, input.original_invoice_id) as { id: string; doc_type: string } | undefined;
+        if (!origPur || origPur.doc_type !== 'PURCHASE') {
+          throw new Error('Original purchase invoice not found');
+        }
+        const origLines = this.db
+          .prepare('SELECT product_id, qty FROM purchase_invoice_lines WHERE company_id = ? AND invoice_id = ?')
+          .all(companyId, origPur.id) as Array<{ product_id: string; qty: string }>;
+        const priorReturnLines = this.db
+          .prepare(
+            `SELECT pil.product_id, pil.qty
+             FROM purchase_invoice_lines pil
+             JOIN purchase_invoices pi ON pi.id = pil.invoice_id
+             WHERE pi.company_id = ? AND pi.doc_type = 'RETURN' AND pi.original_invoice_id = ?`
+          )
+          .all(companyId, origPur.id) as Array<{ product_id: string; qty: string }>;
+        const allowance = calculateRemainingReturnQuantities(origLines, priorReturnLines);
+        validateReturnQuantities(input.lines, allowance);
+      } else {
+        const allPurLines = this.db
+          .prepare(
+            `SELECT pil.product_id, pil.qty
+             FROM purchase_invoice_lines pil
+             JOIN purchase_invoices pi ON pi.id = pil.invoice_id
+             WHERE pi.company_id = ? AND pi.doc_type = 'PURCHASE'`
+          )
+          .all(companyId) as Array<{ product_id: string; qty: string }>;
+        const allReturnLines = this.db
+          .prepare(
+            `SELECT pil.product_id, pil.qty
+             FROM purchase_invoice_lines pil
+             JOIN purchase_invoices pi ON pi.id = pil.invoice_id
+             WHERE pi.company_id = ? AND pi.doc_type = 'RETURN'`
+          )
+          .all(companyId) as Array<{ product_id: string; qty: string }>;
+        const allowance = calculateRemainingReturnQuantities(allPurLines, allReturnLines);
+        validateReturnQuantities(input.lines, allowance);
+      }
+    }
 
     let subtotalTx = d(0);
     let taxTx = d(0);
@@ -1401,6 +2255,9 @@ export class ErpService {
         });
       } else {
         // PURCHASE RETURN: leave inventory at current WAC; capture cost variance vs supplier credit!
+        if (curQty.lt(qtyDec)) {
+          throw new Error(`Insufficient stock in warehouse for purchase return of ${prod.sku}`);
+        }
         const invRemovedBase = qtyDec.mul(curAvg).toDecimalPlaces(2);
         inventoryAssetDeltaBase = inventoryAssetDeltaBase.add(invRemovedBase);
         supplierCreditNetBase = supplierCreditNetBase.add(netLineBase);
@@ -1820,44 +2677,902 @@ export class ErpService {
   }
 
   reverseJournalEntry(companyId: string, actorEmail: string, entryId: string, reason: string): JournalEntry {
+    return this.withTx(() => this.reverseJournalEntryInternal(companyId, actorEmail, entryId, reason));
+  }
+
+  private reverseJournalEntryInternal(
+    companyId: string,
+    actorEmail: string,
+    entryId: string,
+    reason: string,
+    meta?: { sessionId?: string | null; terminalId?: string | null; cashierId?: string | null; managerOverrideBy?: string | null }
+  ): JournalEntry {
+    const orig = this.getJournalEntryById(companyId, entryId);
+    if (!orig) throw new Error('Journal entry not found');
+    if (orig.reversed_by_entry_id) throw new Error('Journal entry has already been reversed');
+    if (!reason.trim()) throw new Error('Reversal reason is required');
+
+    const inverted = orig.lines.map((l) => ({
+      accountId: l.account_id,
+      partyType: l.party_type,
+      partyId: l.party_id,
+      currencyCode: l.currency_code,
+      exchangeRate: l.exchange_rate,
+      debitTx: l.credit_tx,
+      creditTx: l.debit_tx,
+      debitBase: l.credit_base,
+      creditBase: l.debit_base,
+      memo: `Reversal of ${orig.entry_no}: ${reason}`,
+    }));
+
+    const rev = this.postBalancedJournalInternal({
+      companyId,
+      sourceType: 'REVERSAL',
+      sourceId: orig.id,
+      description: `عكس قيد / Reversal of ${orig.entry_no}: ${reason}`,
+      reversesEntryId: orig.id,
+      createdBy: actorEmail,
+      lines: inverted,
+    });
+
+    this.db
+      .prepare(
+        `INSERT INTO journal_reversals (company_id, original_entry_id, reversal_entry_id, reason, reversed_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(companyId, orig.id, rev.id, reason.trim(), actorEmail, new Date().toISOString());
+
+    this.appendAudit(companyId, actorEmail, 'REVERSE_JOURNAL', 'JOURNAL_ENTRY', orig.id, `Reversed ${orig.entry_no} via ${rev.entry_no}`, meta);
+    return rev;
+  }
+
+  private mapSessionRow(
+    raw: Omit<CashRegisterSession, 'allow_credit_sales' | 'allow_invoice_edit_void'> & {
+      allow_credit_sales: number | boolean;
+      allow_invoice_edit_void: number | boolean;
+      shift_access_code_hash?: string | null;
+    }
+  ): CashRegisterSession {
+    const { shift_access_code_hash: _omitHash, ...rest } = raw;
+    const baseSession: CashRegisterSession = {
+      ...rest,
+      allow_credit_sales: Boolean(raw.allow_credit_sales),
+      allow_invoice_edit_void: Boolean(raw.allow_invoice_edit_void),
+    };
+
+    if (baseSession.status !== 'ACTIVE' && baseSession.status !== 'PENDING_HANDOVER') {
+      return baseSession;
+    }
+
+    const invoices = this.db
+      .prepare('SELECT doc_type, status, payment_method, total_base, paid_tx, exchange_rate FROM sales_invoices WHERE company_id = ? AND session_id = ?')
+      .all(baseSession.company_id, baseSession.id) as Array<{
+      doc_type: 'SALE' | 'RETURN';
+      status: 'POSTED' | 'VOIDED';
+      payment_method: 'CASH' | 'CARD' | 'CREDIT' | 'BANK';
+      total_base: string;
+      paid_tx: string;
+      exchange_rate: string;
+    }>;
+    const live = calculateShiftSummary({
+      openingCashBase: baseSession.opening_cash_base,
+      closingCashCountedBase: baseSession.closing_cash_counted_base,
+      invoices,
+    });
+    return {
+      ...baseSession,
+      expected_cash_base: live.expectedCashBase,
+      total_cash_sales_base: live.totalCashSalesBase,
+      total_credit_sales_base: live.totalCreditSalesBase,
+      total_card_bank_sales_base: live.totalCardBankSalesBase,
+      total_returns_base: live.totalReturnsBase,
+      invoice_count: live.invoiceCount,
+    };
+  }
+
+  listCashSessions(companyId: string, cashierId?: string): CashRegisterSession[] {
+    const selectCols = `
+      crs.id, crs.company_id, crs.branch_id, crs.warehouse_id,
+      w.name_ar AS warehouse_name_ar, w.name_en AS warehouse_name_en,
+      crs.terminal_id, crs.terminal_name, crs.cashier_id, crs.cashier_name,
+      crs.session_no, crs.status, crs.allow_credit_sales, crs.allow_invoice_edit_void, crs.max_discount_pct,
+      crs.opening_cash_base, crs.closing_cash_counted_base, crs.expected_cash_base, crs.cash_variance_base,
+      crs.total_cash_sales_base, crs.total_credit_sales_base, crs.total_card_bank_sales_base, crs.total_returns_base,
+      crs.invoice_count, crs.notes, crs.created_by, crs.opened_at, crs.closed_at, crs.reviewed_by, crs.reviewed_at
+    `;
+    const rows = (
+      cashierId
+        ? this.db
+            .prepare(
+              `SELECT ${selectCols}
+               FROM cash_register_sessions crs
+               JOIN warehouses w ON w.id = crs.warehouse_id
+               WHERE crs.company_id = ? AND crs.cashier_id = ?
+               ORDER BY crs.opened_at DESC, crs.rowid DESC`
+            )
+            .all(companyId, cashierId)
+        : this.db
+            .prepare(
+              `SELECT ${selectCols}
+               FROM cash_register_sessions crs
+               JOIN warehouses w ON w.id = crs.warehouse_id
+               WHERE crs.company_id = ?
+               ORDER BY crs.opened_at DESC, crs.rowid DESC`
+            )
+            .all(companyId)
+    ) as unknown as Array<
+      Omit<CashRegisterSession, 'allow_credit_sales' | 'allow_invoice_edit_void'> & {
+        allow_credit_sales: number;
+        allow_invoice_edit_void: number;
+      }
+    >;
+
+    return rows.map((r) => this.mapSessionRow(r));
+  }
+
+  getActiveCashSession(companyId: string, cashierId: string): CashRegisterSession | null {
+    const row = this.db
+      .prepare(
+        `SELECT crs.id, crs.company_id, crs.branch_id, crs.warehouse_id,
+                w.name_ar AS warehouse_name_ar, w.name_en AS warehouse_name_en,
+                crs.terminal_id, crs.terminal_name, crs.cashier_id, crs.cashier_name,
+                crs.session_no, crs.status, crs.allow_credit_sales, crs.allow_invoice_edit_void, crs.max_discount_pct,
+                crs.opening_cash_base, crs.closing_cash_counted_base, crs.expected_cash_base, crs.cash_variance_base,
+                crs.total_cash_sales_base, crs.total_credit_sales_base, crs.total_card_bank_sales_base, crs.total_returns_base,
+                crs.invoice_count, crs.notes, crs.created_by, crs.opened_at, crs.closed_at, crs.reviewed_by, crs.reviewed_at
+         FROM cash_register_sessions crs
+         JOIN warehouses w ON w.id = crs.warehouse_id
+         WHERE crs.company_id = ? AND crs.cashier_id = ? AND crs.status = 'ACTIVE'
+         ORDER BY crs.opened_at DESC LIMIT 1`
+      )
+      .get(companyId, cashierId) as
+      | (Omit<CashRegisterSession, 'allow_credit_sales' | 'allow_invoice_edit_void'> & {
+          allow_credit_sales: number;
+          allow_invoice_edit_void: number;
+        })
+      | undefined;
+    return row ? this.mapSessionRow(row) : null;
+  }
+
+  createPreAuthorizedShift(
+    companyId: string,
+    actorEmail: string,
+    input: {
+      branch_id?: string;
+      warehouse_id?: string;
+      terminal_id: string;
+      terminal_name?: string;
+      cashier_id: string;
+      opening_cash_base: string;
+      shift_access_code: string;
+      allow_credit_sales?: boolean;
+      allow_invoice_edit_void?: boolean;
+      max_discount_pct?: string;
+      notes?: string;
+    }
+  ): CashRegisterSession {
     return this.withTx(() => {
-      const orig = this.getJournalEntryById(companyId, entryId);
-      if (!orig) throw new Error('Journal entry not found');
-      if (orig.reversed_by_entry_id) throw new Error('Journal entry has already been reversed');
-      if (!reason.trim()) throw new Error('Reversal reason is required');
+      const terminalId = (input.terminal_id || '').trim().toUpperCase();
+      if (!terminalId) throw new Error('POS Terminal ID is required (e.g. POS-01)');
+      const terminalName = (input.terminal_name || terminalId).trim();
 
-      const inverted = orig.lines.map((l) => ({
-        accountId: l.account_id,
-        partyType: l.party_type,
-        partyId: l.party_id,
-        currencyCode: l.currency_code,
-        exchangeRate: l.exchange_rate,
-        debitTx: l.credit_tx,
-        creditTx: l.debit_tx,
-        debitBase: l.credit_base,
-        creditBase: l.debit_base,
-        memo: `Reversal of ${orig.entry_no}: ${reason}`,
-      }));
+      const cashier = this.db
+        .prepare("SELECT id, full_name FROM users WHERE company_id = ? AND id = ? AND role = 'CASHIER' AND is_active = 1")
+        .get(companyId, input.cashier_id) as { id: string; full_name: string } | undefined;
+      if (!cashier) throw new Error('Selected active cashier not found');
 
-      const rev = this.postBalancedJournalInternal({
-        companyId,
-        sourceType: 'REVERSAL',
-        sourceId: orig.id,
-        description: `عكس قيد / Reversal of ${orig.entry_no}: ${reason}`,
-        reversesEntryId: orig.id,
-        createdBy: actorEmail,
-        lines: inverted,
-      });
+      const accessCode = (input.shift_access_code || '').trim();
+      if (!/^\d{4,8}$/.test(accessCode)) {
+        throw new Error('Shift Access Code must be 4 to 8 numeric digits');
+      }
+
+      const duplicate = this.findShiftByAccessCodeInternal(accessCode, ['PENDING_HANDOVER', 'ACTIVE']);
+      if (duplicate) {
+        throw new Error('This Shift Access Code is already assigned to an open or pending shift');
+      }
+
+      const openCash = d(input.opening_cash_base || '0');
+      if (openCash.lt(0)) throw new Error('Opening cash float cannot be negative');
+
+      const maxDisc = d(input.max_discount_pct ?? '10.00');
+      if (maxDisc.lt(0) || maxDisc.gt(100)) {
+        throw new Error('Max discount percentage must be between 0 and 100');
+      }
+
+      const branchId =
+        input.branch_id || (this.db.prepare('SELECT id FROM branches WHERE company_id = ? LIMIT 1').get(companyId) as { id: string }).id;
+      const warehouseId =
+        input.warehouse_id ||
+        (this.db.prepare('SELECT id FROM warehouses WHERE company_id = ? ORDER BY is_default DESC LIMIT 1').get(companyId) as { id: string }).id;
+
+      const id = newId();
+      const sessionNo = this.nextDocNumber(companyId, 'cash_register_sessions', 'session_no', 'SHF');
+      const now = new Date().toISOString();
+      const allowCredit = input.allow_credit_sales === false ? 0 : 1;
+      const allowEditVoid = input.allow_invoice_edit_void ? 1 : 0;
 
       this.db
         .prepare(
-          `INSERT INTO journal_reversals (company_id, original_entry_id, reversal_entry_id, reason, reversed_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO cash_register_sessions (
+            id, company_id, branch_id, warehouse_id, terminal_id, terminal_name, shift_access_code_hash,
+            cashier_id, cashier_name, session_no, status, allow_credit_sales, allow_invoice_edit_void,
+            max_discount_pct, opening_cash_base, expected_cash_base, cash_variance_base,
+            total_cash_sales_base, total_credit_sales_base, total_card_bank_sales_base, total_returns_base,
+            invoice_count, notes, created_by, opened_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_HANDOVER', ?, ?, ?, ?, ?, '0.00', '0.00', '0.00', '0.00', '0.00', 0, ?, ?, ?)`
         )
-        .run(companyId, orig.id, rev.id, reason.trim(), actorEmail, new Date().toISOString());
+        .run(
+          id,
+          companyId,
+          branchId,
+          warehouseId,
+          terminalId,
+          terminalName,
+          hashPassword(accessCode),
+          cashier.id,
+          cashier.full_name,
+          sessionNo,
+          allowCredit,
+          allowEditVoid,
+          maxDisc.toFixed(2),
+          openCash.toFixed(2),
+          openCash.toFixed(2),
+          input.notes?.trim() ?? '',
+          actorEmail,
+          now
+        );
 
-      this.appendAudit(companyId, actorEmail, 'REVERSE_JOURNAL', 'JOURNAL_ENTRY', orig.id, `Reversed ${orig.entry_no} via ${rev.entry_no}`);
-      return rev;
+      this.appendAudit(
+        companyId,
+        actorEmail,
+        'CREATE_PREAUTHORIZED_SHIFT',
+        'CASH_SESSION',
+        id,
+        `Pre-authorized shift ${sessionNo} on ${terminalId} for ${cashier.full_name} (Float: ${openCash.toFixed(2)}, Credit: ${Boolean(allowCredit)}, Edit/Void: ${Boolean(allowEditVoid)}, MaxDisc: ${maxDisc.toFixed(2)}%)`,
+        { sessionId: id, terminalId, cashierId: cashier.id }
+      );
+
+      return this.listCashSessions(companyId).find((s) => s.id === id)!;
+    });
+  }
+
+  openCashSession(
+    companyId: string,
+    actor: { userId: string; email: string; fullName: string },
+    input: {
+      branch_id?: string;
+      warehouse_id?: string;
+      terminal_id?: string;
+      terminal_name?: string;
+      opening_cash_base: string;
+      allow_credit_sales?: boolean;
+      allow_invoice_edit_void?: boolean;
+      max_discount_pct?: string;
+      notes?: string;
+    }
+  ): CashRegisterSession {
+    return this.withTx(() => {
+      const existingOpen = this.db
+        .prepare("SELECT id FROM cash_register_sessions WHERE company_id = ? AND cashier_id = ? AND status = 'ACTIVE' LIMIT 1")
+        .get(companyId, actor.userId) as { id: string } | undefined;
+      if (existingOpen) {
+        throw new Error('Cashier already has an active shift session');
+      }
+
+      const openCash = d(input.opening_cash_base || '0');
+      if (openCash.lt(0)) throw new Error('Opening cash balance cannot be negative');
+
+      const terminalId = (input.terminal_id || 'POS-01').trim().toUpperCase();
+      const terminalName = (input.terminal_name || `${terminalId} / نقطة البيع`).trim();
+      const maxDisc = d(input.max_discount_pct ?? '10.00');
+      if (maxDisc.lt(0) || maxDisc.gt(100)) throw new Error('Max discount percentage must be between 0 and 100');
+
+      const branchId =
+        input.branch_id || (this.db.prepare('SELECT id FROM branches WHERE company_id = ? LIMIT 1').get(companyId) as { id: string }).id;
+      const warehouseId =
+        input.warehouse_id ||
+        (this.db.prepare('SELECT id FROM warehouses WHERE company_id = ? ORDER BY is_default DESC LIMIT 1').get(companyId) as { id: string }).id;
+
+      const id = newId();
+      const sessionNo = this.nextDocNumber(companyId, 'cash_register_sessions', 'session_no', 'SHF');
+      const now = new Date().toISOString();
+
+      this.db
+        .prepare(
+          `INSERT INTO cash_register_sessions (
+            id, company_id, branch_id, warehouse_id, terminal_id, terminal_name,
+            cashier_id, cashier_name, session_no,
+            status, allow_credit_sales, allow_invoice_edit_void, max_discount_pct,
+            opening_cash_base, expected_cash_base, cash_variance_base,
+            total_cash_sales_base, total_credit_sales_base, total_card_bank_sales_base, total_returns_base,
+            invoice_count, notes, created_by, opened_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, '0.00', '0.00', '0.00', '0.00', '0.00', 0, ?, ?, ?)`
+        )
+        .run(
+          id,
+          companyId,
+          branchId,
+          warehouseId,
+          terminalId,
+          terminalName,
+          actor.userId,
+          actor.fullName,
+          sessionNo,
+          input.allow_credit_sales === false ? 0 : 1,
+          input.allow_invoice_edit_void ? 1 : 0,
+          maxDisc.toFixed(2),
+          openCash.toFixed(2),
+          openCash.toFixed(2),
+          input.notes?.trim() ?? '',
+          actor.email,
+          now
+        );
+
+      this.appendAudit(
+        companyId,
+        actor.email,
+        'OPEN_SHIFT',
+        'CASH_SESSION',
+        id,
+        `Opened shift ${sessionNo} on ${terminalId} for ${actor.fullName} with opening cash ${openCash.toFixed(2)}`,
+        { sessionId: id, terminalId, cashierId: actor.userId }
+      );
+
+      return this.listCashSessions(companyId).find((s) => s.id === id)!;
+    });
+  }
+
+  closeCashSession(
+    companyId: string,
+    actor: { userId: string; email: string; role: UserRole; shiftId?: string },
+    sessionId: string,
+    input: { closing_cash_counted_base: string; notes?: string }
+  ): CashRegisterSession {
+    return this.withTx(() => {
+      const row = this.db
+        .prepare('SELECT * FROM cash_register_sessions WHERE company_id = ? AND id = ?')
+        .get(companyId, sessionId) as
+        | (Omit<CashRegisterSession, 'allow_credit_sales' | 'allow_invoice_edit_void'> & {
+            allow_credit_sales: number;
+            allow_invoice_edit_void: number;
+          })
+        | undefined;
+      if (!row) throw new Error('Shift session not found');
+      if (row.status !== 'ACTIVE') throw new Error('Shift session is already closed or not active');
+      if (actor.role === 'CASHIER' && row.cashier_id !== actor.userId) {
+        throw new Error('Forbidden: cannot close another cashier shift');
+      }
+      if (actor.role === 'CASHIER' && actor.shiftId && row.id !== actor.shiftId) {
+        throw new Error('Forbidden: terminal token is locked to a different shift');
+      }
+
+      const counted = d(input.closing_cash_counted_base || '0');
+      if (counted.lt(0)) throw new Error('Closing counted cash cannot be negative');
+
+      const invoices = this.db
+        .prepare('SELECT doc_type, status, payment_method, total_base, paid_tx, exchange_rate FROM sales_invoices WHERE company_id = ? AND session_id = ?')
+        .all(companyId, sessionId) as Array<{
+        doc_type: 'SALE' | 'RETURN';
+        status: 'POSTED' | 'VOIDED';
+        payment_method: 'CASH' | 'CARD' | 'CREDIT' | 'BANK';
+        total_base: string;
+        paid_tx: string;
+        exchange_rate: string;
+      }>;
+
+      const summary = calculateShiftSummary({
+        openingCashBase: row.opening_cash_base,
+        closingCashCountedBase: counted.toFixed(2),
+        invoices,
+      });
+
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE cash_register_sessions
+           SET status = 'CLOSED_PENDING_AUDIT',
+               closing_cash_counted_base = ?,
+               expected_cash_base = ?,
+               cash_variance_base = ?,
+               total_cash_sales_base = ?,
+               total_credit_sales_base = ?,
+               total_card_bank_sales_base = ?,
+               total_returns_base = ?,
+               invoice_count = ?,
+               notes = ?,
+               closed_at = ?
+           WHERE company_id = ? AND id = ?`
+        )
+        .run(
+          counted.toFixed(2),
+          summary.expectedCashBase,
+          summary.cashVarianceBase,
+          summary.totalCashSalesBase,
+          summary.totalCreditSalesBase,
+          summary.totalCardBankSalesBase,
+          summary.totalReturnsBase,
+          summary.invoiceCount,
+          input.notes?.trim() || row.notes || '',
+          now,
+          companyId,
+          sessionId
+        );
+
+      this.appendAudit(
+        companyId,
+        actor.email,
+        'CLOSE_SHIFT',
+        'CASH_SESSION',
+        sessionId,
+        `Blind-closed shift ${row.session_no} on ${row.terminal_id} (${row.cashier_name}) — Expected: ${summary.expectedCashBase}, Counted: ${counted.toFixed(2)}, Variance: ${summary.cashVarianceBase}`,
+        { sessionId, terminalId: row.terminal_id, cashierId: row.cashier_id }
+      );
+
+      return this.listCashSessions(companyId).find((s) => s.id === sessionId)!;
+    });
+  }
+
+  reviewCashSession(companyId: string, actorEmail: string, sessionId: string, notes?: string): CashRegisterSession {
+    return this.withTx(() => {
+      const row = this.db
+        .prepare('SELECT * FROM cash_register_sessions WHERE company_id = ? AND id = ?')
+        .get(companyId, sessionId) as
+        | (Omit<CashRegisterSession, 'allow_credit_sales' | 'allow_invoice_edit_void'> & {
+            allow_credit_sales: number;
+            allow_invoice_edit_void: number;
+          })
+        | undefined;
+      if (!row) throw new Error('Shift session not found');
+      if (row.status !== 'CLOSED_PENDING_AUDIT') {
+        throw new Error(
+          row.status === 'AUDITED_POSTED'
+            ? 'Shift has already been audited and posted'
+            : 'Close shift before approving and posting'
+        );
+      }
+
+      const now = new Date().toISOString();
+      this.db
+        .prepare("UPDATE cash_register_sessions SET status = 'AUDITED_POSTED', reviewed_by = ?, reviewed_at = ?, notes = ? WHERE company_id = ? AND id = ?")
+        .run(actorEmail, now, notes?.trim() || row.notes || '', companyId, sessionId);
+
+      this.appendAudit(
+        companyId,
+        actorEmail,
+        'APPROVE_POST_SHIFT',
+        'CASH_SESSION',
+        sessionId,
+        `Manager ${actorEmail} audited & posted shift ${row.session_no} on ${row.terminal_id} (Variance: ${row.cash_variance_base})`,
+        { sessionId, terminalId: row.terminal_id, cashierId: row.cashier_id }
+      );
+
+      return this.listCashSessions(companyId).find((s) => s.id === sessionId)!;
+    });
+  }
+
+  voidSalesInvoice(
+    companyId: string,
+    actor: { userId: string; email: string; fullName: string; role: UserRole },
+    invoiceId: string,
+    input: { reason: string; manager_pin?: string }
+  ): SalesInvoice {
+    return this.withTx(() => {
+      const inv = this.db
+        .prepare('SELECT * FROM sales_invoices WHERE company_id = ? AND id = ?')
+        .get(companyId, invoiceId) as SalesInvoice | undefined;
+      if (!inv) throw new Error('Sales invoice not found');
+      if (inv.status === 'VOIDED') throw new Error('Invoice is already voided');
+
+      const linkedReturn = this.db
+        .prepare("SELECT invoice_no FROM sales_invoices WHERE company_id = ? AND original_invoice_id = ? AND status != 'VOIDED' LIMIT 1")
+        .get(companyId, invoiceId) as { invoice_no: string } | undefined;
+      if (linkedReturn) {
+        throw new Error(`Cannot void invoice with active return (${linkedReturn.invoice_no})`);
+      }
+
+      const userRow = this.db
+        .prepare('SELECT id, can_void_invoice FROM users WHERE company_id = ? AND id = ?')
+        .get(companyId, actor.userId) as { id: string; can_void_invoice: number } | undefined;
+
+      const sess = inv.session_id
+        ? (this.db
+            .prepare('SELECT id, terminal_id, status, allow_invoice_edit_void FROM cash_register_sessions WHERE company_id = ? AND id = ?')
+            .get(companyId, inv.session_id) as
+            | { id: string; terminal_id: string; status: string; allow_invoice_edit_void: number }
+            | undefined)
+        : undefined;
+
+      if (actor.role === 'CASHIER' && sess && sess.status !== 'ACTIVE') {
+        throw new Error('Cannot void invoices belonging to a closed shift');
+      }
+
+      let overrideOwner: { id: string; email: string; full_name: string } | null = null;
+      if (input.manager_pin && input.manager_pin.trim()) {
+        overrideOwner = this.verifyCompanyManagerPin(companyId, input.manager_pin);
+        if (!overrideOwner) {
+          throw new Error('Invalid Manager PIN override');
+        }
+      }
+
+      validatePostCheckoutAuthorization({
+        actorRole: actor.role,
+        hasExplicitPermission: Boolean(userRow?.can_void_invoice) || Boolean(sess?.allow_invoice_edit_void),
+        shiftAllowsEditVoid: sess ? Boolean(sess.allow_invoice_edit_void) : true,
+        managerOverrideVerified: Boolean(overrideOwner),
+        reason: input.reason ?? '',
+      });
+
+      const reason = input.reason.trim();
+      const now = new Date().toISOString();
+      const terminalId = inv.terminal_id ?? sess?.terminal_id ?? null;
+      const auditMeta = {
+        sessionId: inv.session_id ?? null,
+        terminalId,
+        cashierId: actor.userId,
+        managerOverrideBy: overrideOwner ? `${overrideOwner.full_name} (${overrideOwner.email})` : null,
+      };
+
+      // 1. Post balanced accounting reversal
+      this.reverseJournalEntryInternal(companyId, actor.email, inv.journal_entry_id, `Void ${inv.invoice_no}: ${reason}`, auditMeta);
+
+      // 2. Restore/adjust physical inventory balances & append stock_movements
+      const invLines = this.db
+        .prepare('SELECT product_id, qty, cogs_base FROM sales_invoice_lines WHERE company_id = ? AND invoice_id = ?')
+        .all(companyId, inv.id) as Array<{ product_id: string; qty: string; cogs_base: string }>;
+
+      for (const l of invLines) {
+        const bal = this.db
+          .prepare('SELECT qty_on_hand, avg_cost_base FROM inventory_balances WHERE company_id = ? AND warehouse_id = ? AND product_id = ?')
+          .get(companyId, inv.warehouse_id, l.product_id) as { qty_on_hand: string; avg_cost_base: string } | undefined;
+        const curQty = d(bal?.qty_on_hand ?? '0');
+        const avgCost = bal?.avg_cost_base ?? '0.0000';
+        const lineQty = d(l.qty);
+        const signedQty = inv.doc_type === 'SALE' ? lineQty : lineQty.neg();
+        const nextQty = curQty.add(signedQty);
+
+        this.upsertBalance(companyId, inv.warehouse_id, l.product_id, roundQty(nextQty), avgCost, now);
+        this.db
+          .prepare(
+            `INSERT INTO stock_movements (id, company_id, warehouse_id, product_id, movement_type, qty_delta, unit_cost_base, total_cost_base, reference_no, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            newId(),
+            companyId,
+            inv.warehouse_id,
+            l.product_id,
+            inv.doc_type === 'SALE' ? 'SALE_RETURN' : 'ADJUSTMENT',
+            roundQty(signedQty),
+            avgCost,
+            l.cogs_base,
+            `VOID-${inv.invoice_no}`,
+            now
+          );
+      }
+
+      // 3. Reverse AR balance impact if invoice had unpaid credit portion
+      const unpaidTx = d(inv.total_tx).sub(d(inv.paid_tx));
+      if (inv.customer_id && unpaidTx.gt(0)) {
+        const unpaidBase = unpaidTx.mul(d(inv.exchange_rate)).toDecimalPlaces(2);
+        const deltaAr = inv.doc_type === 'SALE' ? unpaidBase.neg() : unpaidBase;
+        const cust = this.db.prepare('SELECT balance_base FROM parties WHERE id = ?').get(inv.customer_id) as { balance_base: string };
+        this.db.prepare('UPDATE parties SET balance_base = ? WHERE id = ?').run(d(cust.balance_base).add(deltaAr).toFixed(2), inv.customer_id);
+      }
+
+      // 4. Mark invoice VOIDED
+      this.db
+        .prepare("UPDATE sales_invoices SET status = 'VOIDED', voided_at = ?, voided_by = ?, void_reason = ? WHERE company_id = ? AND id = ?")
+        .run(now, actor.email, reason, companyId, inv.id);
+
+      const overrideNote = overrideOwner ? ` | Manager Override: ${overrideOwner.full_name}` : '';
+      this.appendAudit(
+        companyId,
+        actor.email,
+        'VOID_SALES_INVOICE',
+        'SALES_INVOICE',
+        inv.id,
+        `Voided ${inv.invoice_no} (${inv.total_tx} ${inv.currency_code}) by ${actor.fullName} | Reason: ${reason}${overrideNote}`,
+        auditMeta
+      );
+
+      return this.listSales(companyId).find((s) => s.id === inv.id)!;
+    });
+  }
+
+  editSalesInvoice(
+    companyId: string,
+    actor: { userId: string; email: string; fullName: string; role: UserRole },
+    invoiceId: string,
+    input: {
+      reason: string;
+      manager_pin?: string;
+      customer_id?: string | null;
+      payment_method: 'CASH' | 'CARD' | 'CREDIT' | 'BANK';
+      paid_tx?: string;
+      lines: InvoiceLineInput[];
+    }
+  ): SalesInvoice {
+    return this.withTx(() => {
+      const inv = this.db
+        .prepare('SELECT * FROM sales_invoices WHERE company_id = ? AND id = ?')
+        .get(companyId, invoiceId) as SalesInvoice | undefined;
+      if (!inv) throw new Error('Sales invoice not found');
+      if (inv.status === 'VOIDED') throw new Error('Cannot edit a voided invoice');
+      if (inv.doc_type !== 'SALE') throw new Error('Only sale invoices can be edited post-checkout');
+      if (!input.lines || input.lines.length === 0) throw new Error('Invoice must contain at least one line');
+
+      const linkedReturn = this.db
+        .prepare("SELECT invoice_no FROM sales_invoices WHERE company_id = ? AND original_invoice_id = ? AND status != 'VOIDED' LIMIT 1")
+        .get(companyId, invoiceId) as { invoice_no: string } | undefined;
+      if (linkedReturn) {
+        throw new Error(`Cannot edit invoice with active return (${linkedReturn.invoice_no})`);
+      }
+
+      const userRow = this.db
+        .prepare('SELECT id, can_edit_invoice FROM users WHERE company_id = ? AND id = ?')
+        .get(companyId, actor.userId) as { id: string; can_edit_invoice: number } | undefined;
+
+      const sess = inv.session_id
+        ? (this.db
+            .prepare('SELECT id, terminal_id, status, allow_credit_sales, allow_invoice_edit_void, max_discount_pct FROM cash_register_sessions WHERE company_id = ? AND id = ?')
+            .get(companyId, inv.session_id) as
+            | {
+                id: string;
+                terminal_id: string;
+                status: string;
+                allow_credit_sales: number;
+                allow_invoice_edit_void: number;
+                max_discount_pct: string;
+              }
+            | undefined)
+        : undefined;
+
+      if (actor.role === 'CASHIER' && sess && sess.status !== 'ACTIVE') {
+        throw new Error('Cannot edit invoices belonging to a closed shift');
+      }
+
+      let overrideOwner: { id: string; email: string; full_name: string } | null = null;
+      if (input.manager_pin && input.manager_pin.trim()) {
+        overrideOwner = this.verifyCompanyManagerPin(companyId, input.manager_pin);
+        if (!overrideOwner) {
+          throw new Error('Invalid Manager PIN override');
+        }
+      }
+
+      validatePostCheckoutAuthorization({
+        actorRole: actor.role,
+        hasExplicitPermission: Boolean(userRow?.can_edit_invoice) || Boolean(sess?.allow_invoice_edit_void),
+        shiftAllowsEditVoid: sess ? Boolean(sess.allow_invoice_edit_void) : true,
+        managerOverrideVerified: Boolean(overrideOwner),
+        reason: input.reason ?? '',
+      });
+
+      const reason = input.reason.trim();
+      const now = new Date().toISOString();
+      const company = this.getCompany(companyId)!;
+      const effectiveCustomerId = input.customer_id !== undefined ? input.customer_id || null : inv.customer_id;
+      const fxRate = inv.exchange_rate;
+      const currencyCode = inv.currency_code;
+
+      const auditMeta = {
+        sessionId: inv.session_id ?? null,
+        terminalId: inv.terminal_id ?? sess?.terminal_id ?? null,
+        cashierId: actor.userId,
+        managerOverrideBy: overrideOwner ? `${overrideOwner.full_name} (${overrideOwner.email})` : null,
+      };
+
+      // 1. Reverse prior posted journal & restore prior stock/AR cleanly (append-only)
+      this.reverseJournalEntryInternal(companyId, actor.email, inv.journal_entry_id, `Edit ${inv.invoice_no}: ${reason}`, auditMeta);
+
+      const priorLines = this.db
+        .prepare('SELECT product_id, qty, cogs_base FROM sales_invoice_lines WHERE company_id = ? AND invoice_id = ?')
+        .all(companyId, inv.id) as Array<{ product_id: string; qty: string; cogs_base: string }>;
+
+      for (const pl of priorLines) {
+        const bal = this.db
+          .prepare('SELECT qty_on_hand, avg_cost_base FROM inventory_balances WHERE company_id = ? AND warehouse_id = ? AND product_id = ?')
+          .get(companyId, inv.warehouse_id, pl.product_id) as { qty_on_hand: string; avg_cost_base: string } | undefined;
+        const curQty = d(bal?.qty_on_hand ?? '0');
+        const avgCost = bal?.avg_cost_base ?? '0.0000';
+        const restoredQty = curQty.add(d(pl.qty));
+        this.upsertBalance(companyId, inv.warehouse_id, pl.product_id, roundQty(restoredQty), avgCost, now);
+        this.db
+          .prepare(
+            `INSERT INTO stock_movements (id, company_id, warehouse_id, product_id, movement_type, qty_delta, unit_cost_base, total_cost_base, reference_no, created_at)
+             VALUES (?, ?, ?, ?, 'ADJUSTMENT', ?, ?, ?, ?, ?)`
+          )
+          .run(newId(), companyId, inv.warehouse_id, pl.product_id, roundQty(pl.qty), avgCost, pl.cogs_base, `EDIT-REV-${inv.invoice_no}`, now);
+      }
+
+      const priorUnpaidTx = d(inv.total_tx).sub(d(inv.paid_tx));
+      if (inv.customer_id && priorUnpaidTx.gt(0)) {
+        const priorUnpaidBase = priorUnpaidTx.mul(d(fxRate)).toDecimalPlaces(2);
+        const cust = this.db.prepare('SELECT balance_base FROM parties WHERE id = ?').get(inv.customer_id) as { balance_base: string };
+        this.db.prepare('UPDATE parties SET balance_base = ? WHERE id = ?').run(d(cust.balance_base).sub(priorUnpaidBase).toFixed(2), inv.customer_id);
+      }
+
+      // 2. Recompute new invoice lines, totals, stock & balanced journal
+      let subtotalTx = d(0);
+      let discountTx = d(0);
+      let taxTx = d(0);
+      let totalTx = d(0);
+      let totalCogsBase = d(0);
+
+      const preparedLines: Array<{
+        productId: string;
+        qty: string;
+        unitPriceTx: string;
+        discountTx: string;
+        taxRate: string;
+        taxTx: string;
+        lineTotalTx: string;
+        cogsBase: string;
+        newQty: string;
+        avgCostBase: string;
+      }> = [];
+
+      for (const rawLine of input.lines) {
+        const prod = this.db
+          .prepare('SELECT * FROM products WHERE company_id = ? AND id = ?')
+          .get(companyId, rawLine.product_id) as { id: string; tax_rate: string; cost_price: string } | undefined;
+        if (!prod) throw new Error(`Product ${rawLine.product_id} not found`);
+
+        const bal = this.db
+          .prepare('SELECT qty_on_hand, avg_cost_base FROM inventory_balances WHERE company_id = ? AND warehouse_id = ? AND product_id = ?')
+          .get(companyId, inv.warehouse_id, prod.id) as { qty_on_hand: string; avg_cost_base: string } | undefined;
+        const curQty = d(bal?.qty_on_hand ?? '0');
+        const avgCost = d(bal?.avg_cost_base ?? prod.cost_price);
+
+        const calc = calculateLineTotals({
+          qty: rawLine.qty,
+          unitPrice: rawLine.unit_price,
+          discountAmount: rawLine.discount_amount ?? '0',
+          taxRatePercent: rawLine.tax_rate ?? prod.tax_rate ?? company.default_tax_rate,
+          taxMode: company.price_tax_mode,
+        });
+
+        const qtyDec = d(calc.qty);
+        const lineCogs = qtyDec.mul(avgCost).toDecimalPlaces(2);
+        subtotalTx = subtotalTx.add(d(calc.net_tx));
+        discountTx = discountTx.add(d(calc.discount_tx));
+        taxTx = taxTx.add(d(calc.tax_tx));
+        totalTx = totalTx.add(d(calc.gross_tx));
+        totalCogsBase = totalCogsBase.add(lineCogs);
+
+        preparedLines.push({
+          productId: prod.id,
+          qty: calc.qty,
+          unitPriceTx: calc.unit_price_tx,
+          discountTx: calc.discount_tx,
+          taxRate: rawLine.tax_rate ?? prod.tax_rate ?? company.default_tax_rate,
+          taxTx: calc.tax_tx,
+          lineTotalTx: calc.gross_tx,
+          cogsBase: lineCogs.toFixed(2),
+          newQty: roundQty(curQty.sub(qtyDec)),
+          avgCostBase: avgCost.toFixed(4),
+        });
+      }
+
+      const totalBase = totalTx.mul(d(fxRate)).toDecimalPlaces(2);
+      const netBase = subtotalTx.mul(d(fxRate)).toDecimalPlaces(2);
+      const taxBase = totalBase.sub(netBase);
+      const requestedPaid = input.payment_method === 'CREDIT' ? d(input.paid_tx ?? '0') : d(input.paid_tx ?? totalTx);
+      const paidTx = requestedPaid.gt(totalTx) ? totalTx : requestedPaid;
+      const unpaidTx = totalTx.sub(paidTx);
+
+      validatePosCheckoutGuards({
+        enforceOpenShift: false,
+        hasOpenShift: true,
+        lineCount: input.lines.length,
+        docType: 'SALE',
+        paymentMethod: input.payment_method,
+        totalTx: totalTx.toFixed(2),
+        paidTx: paidTx.toFixed(2),
+        customerId: effectiveCustomerId,
+        allowCreditSales: sess ? Boolean(sess.allow_credit_sales) : undefined,
+        maxDiscountPct: sess?.max_discount_pct,
+        lines: preparedLines.map((l) => ({
+          qty: l.qty,
+          unit_price: l.unitPriceTx,
+          discount_amount: l.discountTx,
+        })),
+      });
+
+      const paidBase = paidTx.mul(d(fxRate)).toDecimalPlaces(2);
+      const unpaidBase = totalBase.sub(paidBase);
+
+      const cashAcc = this.getAccountByRole(companyId, input.payment_method === 'BANK' || input.payment_method === 'CARD' ? 'BANK' : 'CASH');
+      const arAcc = this.getAccountByRole(companyId, 'AR');
+      const revAcc = this.getAccountByRole(companyId, 'SALES_REV');
+      const outVatAcc = this.getAccountByRole(companyId, 'OUTPUT_VAT');
+      const cogsAcc = this.getAccountByRole(companyId, 'COGS');
+      const invAcc = this.getAccountByRole(companyId, 'INVENTORY');
+
+      const journalLines: Parameters<ErpService['postBalancedJournalInternal']>[0]['lines'] = [];
+      if (paidBase.gt(0)) {
+        journalLines.push({ accountId: cashAcc.id, currencyCode, exchangeRate: fxRate, debitTx: paidTx.toFixed(2), creditTx: '0.00', debitBase: paidBase.toFixed(2), creditBase: '0.00', memo: `${inv.invoice_no} (Edited)` });
+      }
+      if (unpaidBase.gt(0)) {
+        journalLines.push({ accountId: arAcc.id, partyType: 'CUSTOMER', partyId: effectiveCustomerId!, currencyCode, exchangeRate: fxRate, debitTx: unpaidTx.toFixed(2), creditTx: '0.00', debitBase: unpaidBase.toFixed(2), creditBase: '0.00', memo: `${inv.invoice_no} (Edited)` });
+      }
+      journalLines.push({ accountId: revAcc.id, currencyCode, exchangeRate: fxRate, debitTx: '0.00', creditTx: subtotalTx.toFixed(2), debitBase: '0.00', creditBase: netBase.toFixed(2), memo: `${inv.invoice_no} (Edited)` });
+      if (taxBase.gt(0)) {
+        journalLines.push({ accountId: outVatAcc.id, currencyCode, exchangeRate: fxRate, debitTx: '0.00', creditTx: taxTx.toFixed(2), debitBase: '0.00', creditBase: taxBase.toFixed(2), memo: `${inv.invoice_no} (Edited)` });
+      }
+      if (totalCogsBase.gt(0)) {
+        journalLines.push({ accountId: cogsAcc.id, currencyCode: company.base_currency, exchangeRate: '1.0000', debitTx: totalCogsBase.toFixed(2), creditTx: '0.00', debitBase: totalCogsBase.toFixed(2), creditBase: '0.00', memo: `${inv.invoice_no} COGS (Edited)` });
+        journalLines.push({ accountId: invAcc.id, currencyCode: company.base_currency, exchangeRate: '1.0000', debitTx: '0.00', creditTx: totalCogsBase.toFixed(2), debitBase: '0.00', creditBase: totalCogsBase.toFixed(2), memo: `${inv.invoice_no} Inventory (Edited)` });
+      }
+
+      const newJe = this.postBalancedJournalInternal({
+        companyId,
+        sourceType: 'SALES_INVOICE_EDIT',
+        sourceId: inv.id,
+        description: `تعديل فاتورة مبيعات / Edited Sales Invoice ${inv.invoice_no}: ${reason}`,
+        createdBy: actor.email,
+        lines: journalLines,
+      });
+
+      this.db.prepare('DELETE FROM sales_invoice_lines WHERE company_id = ? AND invoice_id = ?').run(companyId, inv.id);
+      for (const line of preparedLines) {
+        this.db
+          .prepare(
+            `INSERT INTO sales_invoice_lines (id, company_id, invoice_id, product_id, qty, unit_price_tx, discount_tx, tax_rate, tax_tx, line_total_tx, cogs_base)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(newId(), companyId, inv.id, line.productId, line.qty, line.unitPriceTx, line.discountTx, line.taxRate, line.taxTx, line.lineTotalTx, line.cogsBase);
+
+        this.upsertBalance(companyId, inv.warehouse_id, line.productId, line.newQty, line.avgCostBase, now);
+        this.db
+          .prepare(
+            `INSERT INTO stock_movements (id, company_id, warehouse_id, product_id, movement_type, qty_delta, unit_cost_base, total_cost_base, reference_no, created_at)
+             VALUES (?, ?, ?, ?, 'SALE', ?, ?, ?, ?, ?)`
+          )
+          .run(newId(), companyId, inv.warehouse_id, line.productId, roundQty(d(line.qty).neg()), line.avgCostBase, line.cogsBase, `EDIT-${inv.invoice_no}`, now);
+      }
+
+      if (effectiveCustomerId && unpaidBase.gt(0)) {
+        const cust = this.db.prepare('SELECT balance_base FROM parties WHERE id = ?').get(effectiveCustomerId) as { balance_base: string };
+        this.db.prepare('UPDATE parties SET balance_base = ? WHERE id = ?').run(d(cust.balance_base).add(unpaidBase).toFixed(2), effectiveCustomerId);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE sales_invoices
+           SET customer_id = ?, subtotal_tx = ?, discount_tx = ?, tax_tx = ?, total_tx = ?, total_base = ?,
+               paid_tx = ?, payment_method = ?, journal_entry_id = ?,
+               last_edited_at = ?, last_edited_by = ?, edit_reason = ?
+           WHERE company_id = ? AND id = ?`
+        )
+        .run(
+          effectiveCustomerId,
+          subtotalTx.toFixed(2),
+          discountTx.toFixed(2),
+          taxTx.toFixed(2),
+          totalTx.toFixed(2),
+          totalBase.toFixed(2),
+          paidTx.toFixed(2),
+          input.payment_method,
+          newJe.id,
+          now,
+          actor.email,
+          reason,
+          companyId,
+          inv.id
+        );
+
+      const overrideNote = overrideOwner ? ` | Manager Override: ${overrideOwner.full_name}` : '';
+      this.appendAudit(
+        companyId,
+        actor.email,
+        'EDIT_SALES_INVOICE',
+        'SALES_INVOICE',
+        inv.id,
+        `Edited ${inv.invoice_no} (${inv.payment_method} ${inv.total_tx} -> ${input.payment_method} ${totalTx.toFixed(2)} ${currencyCode}) by ${actor.fullName} | Reason: ${reason}${overrideNote}`,
+        auditMeta
+      );
+
+      return this.listSales(companyId).find((s) => s.id === inv.id)!;
     });
   }
 
@@ -1975,9 +3690,11 @@ export class ErpService {
     const invoices = this.db
       .prepare(
         `SELECT si.*,
+                orig.invoice_no AS original_invoice_no,
                 COALESCE(p.name_ar, 'عميل نقدي') AS customer_name_ar,
                 COALESCE(p.name_en, 'Walk-in Cash Customer') AS customer_name_en
          FROM sales_invoices si
+         LEFT JOIN sales_invoices orig ON orig.id = si.original_invoice_id
          LEFT JOIN parties p ON p.id = si.customer_id
          WHERE si.company_id = ?
          ORDER BY si.created_at DESC, si.rowid DESC`
@@ -2003,15 +3720,36 @@ export class ErpService {
   }
 
   listPurchases(companyId: string): PurchaseInvoice[] {
-    return this.db
+    const invoices = this.db
       .prepare(
-        `SELECT pi.*, p.name_ar AS supplier_name_ar, p.name_en AS supplier_name_en
+        `SELECT pi.*,
+                orig.invoice_no AS original_invoice_no,
+                p.name_ar AS supplier_name_ar,
+                p.name_en AS supplier_name_en
          FROM purchase_invoices pi
+         LEFT JOIN purchase_invoices orig ON orig.id = pi.original_invoice_id
          JOIN parties p ON p.id = pi.supplier_id
          WHERE pi.company_id = ?
          ORDER BY pi.created_at DESC, pi.rowid DESC`
       )
       .all(companyId) as unknown as PurchaseInvoice[];
+
+    const lines = this.db
+      .prepare(
+        `SELECT pil.*, pr.name_ar AS product_name_ar, pr.name_en AS product_name_en
+         FROM purchase_invoice_lines pil
+         JOIN products pr ON pr.id = pil.product_id
+         WHERE pil.company_id = ?`
+      )
+      .all(companyId) as unknown as PurchaseInvoiceLine[];
+
+    const byInv = new Map<string, PurchaseInvoiceLine[]>();
+    for (const l of lines) {
+      const arr = byInv.get(l.invoice_id) ?? [];
+      arr.push(l);
+      byInv.set(l.invoice_id, arr);
+    }
+    return invoices.map((inv) => ({ ...inv, lines: byInv.get(inv.id) ?? [] }));
   }
 
   listPayments(companyId: string): PaymentRecord[] {
@@ -2230,16 +3968,22 @@ export class ErpService {
       idempotency_key: string;
       type: 'SALE';
       payload: Parameters<ErpService['createSaleInternal']>[2];
-    }>
+    }>,
+    actorContext?: { userId: string; fullName: string; role: UserRole; shiftId?: string; terminalId?: string }
   ): { results: Array<{ idempotency_key: string; status: 'SYNCED' | 'FAILED'; invoice_no?: string; error?: string }> } {
     const results: Array<{ idempotency_key: string; status: 'SYNCED' | 'FAILED'; invoice_no?: string; error?: string }> = [];
     for (const op of operations) {
       try {
         if (op.type === 'SALE') {
-          const inv = this.createSale(companyId, actorEmail, {
-            ...op.payload,
-            idempotency_key: op.idempotency_key,
-          });
+          const inv = this.createSale(
+            companyId,
+            actorEmail,
+            {
+              ...op.payload,
+              idempotency_key: op.idempotency_key,
+            },
+            actorContext
+          );
           results.push({ idempotency_key: op.idempotency_key, status: 'SYNCED', invoice_no: inv.invoice_no });
         } else {
           results.push({ idempotency_key: op.idempotency_key, status: 'FAILED', error: 'Unsupported outbox operation type' });

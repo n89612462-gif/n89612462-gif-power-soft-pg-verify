@@ -27,8 +27,11 @@ export interface OfflineOutboxItem {
   payload: {
     branch_id?: string;
     warehouse_id?: string;
+    session_id?: string | null;
+    terminal_id?: string | null;
     customer_id?: string | null;
     doc_type: 'SALE' | 'RETURN';
+    original_invoice_id?: string | null;
     currency_code: string;
     exchange_rate: string;
     payment_method: 'CASH' | 'CARD' | 'CREDIT' | 'BANK';

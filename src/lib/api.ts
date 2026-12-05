@@ -2,6 +2,8 @@ import type {
   Account,
   AuditLogRecord,
   Branch,
+  CashierDirectoryItem,
+  CashRegisterSession,
   Company,
   CurrencyRate,
   ExpenseRecord,
@@ -14,6 +16,7 @@ import type {
   Product,
   PurchaseInvoice,
   SalesInvoice,
+  StaffMember,
   StockMovement,
   UserRole,
   Warehouse,
@@ -25,12 +28,17 @@ export interface AuthUser {
   full_name: string;
   role: UserRole;
   company_id: string;
+  can_void_invoice?: boolean;
+  can_edit_invoice?: boolean;
+  shift_id?: string | null;
+  terminal_id?: string | null;
 }
 
 export interface AuthResponse {
   token: string;
   user: AuthUser;
   company: Company;
+  session?: CashRegisterSession;
 }
 
 export interface WorkspaceBootstrap {
@@ -48,6 +56,8 @@ export interface WorkspaceBootstrap {
   journals: JournalEntry[];
   movements: StockMovement[];
   auditLogs: AuditLogRecord[];
+  sessions: CashRegisterSession[];
+  staff: StaffMember[];
   statements: FinancialStatements;
   storageAdapter: {
     engine: string;
@@ -90,10 +100,24 @@ export const api = {
       '/api/v1/companies'
     ),
 
+  listCashiers: () => request<{ cashiers: CashierDirectoryItem[] }>('/api/v1/auth/cashiers'),
+
   demoLogin: () => request<AuthResponse>('/api/v1/auth/demo-login', { method: 'POST' }),
 
   login: (body: { email: string; password: string; company_id?: string }) =>
     request<AuthResponse>('/api/v1/auth/login', { method: 'POST', body: JSON.stringify(body) }),
+
+  cashierLogin: (body: { cashier_id: string; pin: string }) =>
+    request<AuthResponse>('/api/v1/auth/cashier-login', { method: 'POST', body: JSON.stringify(body) }),
+
+  shiftLogin: (body: { shift_access_code: string; company_id?: string }) =>
+    request<AuthResponse>('/api/v1/auth/shift-login', { method: 'POST', body: JSON.stringify(body) }),
+
+  managerPinLogin: (body: { company_id?: string; email?: string; pin: string }) =>
+    request<AuthResponse>('/api/v1/auth/manager-pin-login', { method: 'POST', body: JSON.stringify(body) }),
+
+  updateManagerPin: (pin: string) =>
+    request<{ ok: true }>('/api/v1/auth/manager-pin', { method: 'POST', body: JSON.stringify({ pin }) }),
 
   register: (body: {
     company_name_ar: string;
@@ -104,10 +128,97 @@ export const api = {
     full_name: string;
     email: string;
     password: string;
+    manager_pin?: string;
     opening_cash?: string;
   }) => request<AuthResponse>('/api/v1/auth/register', { method: 'POST', body: JSON.stringify(body) }),
 
   bootstrap: () => request<WorkspaceBootstrap>('/api/v1/bootstrap'),
+
+  listSessions: () => request<{ sessions: CashRegisterSession[] }>('/api/v1/pos/sessions'),
+
+  createShift: (body: {
+    warehouse_id?: string;
+    terminal_id: string;
+    terminal_name?: string;
+    cashier_id: string;
+    opening_cash_base: string;
+    shift_access_code: string;
+    allow_credit_sales?: boolean;
+    allow_invoice_edit_void?: boolean;
+    max_discount_pct?: string;
+    notes?: string;
+  }) => request<{ session: CashRegisterSession }>('/api/v1/pos/sessions', { method: 'POST', body: JSON.stringify(body) }),
+
+  openSession: (body: {
+    branch_id?: string;
+    warehouse_id?: string;
+    terminal_id?: string;
+    terminal_name?: string;
+    opening_cash_base: string;
+    allow_credit_sales?: boolean;
+    allow_invoice_edit_void?: boolean;
+    max_discount_pct?: string;
+    notes?: string;
+  }) => request<{ session: CashRegisterSession }>('/api/v1/pos/sessions/open', { method: 'POST', body: JSON.stringify(body) }),
+
+  closeSession: (sessionId: string, body: { closing_cash_counted_base: string; notes?: string }) =>
+    request<{ session: CashRegisterSession }>(`/api/v1/pos/sessions/${encodeURIComponent(sessionId)}/close`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  reviewSession: (sessionId: string, notes?: string) =>
+    request<{ session: CashRegisterSession }>(`/api/v1/pos/sessions/${encodeURIComponent(sessionId)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ notes }),
+    }),
+
+  voidInvoice: (invoiceId: string, body: { reason: string; manager_pin?: string }) =>
+    request<{ invoice: SalesInvoice }>(`/api/v1/pos/invoices/${encodeURIComponent(invoiceId)}/void`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  editInvoice: (
+    invoiceId: string,
+    body: {
+      reason: string;
+      manager_pin?: string;
+      customer_id?: string | null;
+      payment_method: 'CASH' | 'CARD' | 'CREDIT' | 'BANK';
+      paid_tx?: string;
+      lines: InvoiceLineInput[];
+    }
+  ) =>
+    request<{ invoice: SalesInvoice }>(`/api/v1/pos/invoices/${encodeURIComponent(invoiceId)}/edit`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  listStaff: () => request<{ staff: StaffMember[] }>('/api/v1/staff'),
+
+  createCashier: (body: {
+    full_name: string;
+    email?: string;
+    pin: string;
+    can_void_invoice?: boolean;
+    can_edit_invoice?: boolean;
+  }) => request<{ member: StaffMember }>('/api/v1/staff/cashiers', { method: 'POST', body: JSON.stringify(body) }),
+
+  updateCashier: (
+    cashierId: string,
+    body: {
+      full_name?: string;
+      pin?: string;
+      can_void_invoice?: boolean;
+      can_edit_invoice?: boolean;
+      is_active?: boolean;
+    }
+  ) =>
+    request<{ member: StaffMember }>(`/api/v1/staff/cashiers/${encodeURIComponent(cashierId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
 
   createProduct: (body: {
     sku: string;
@@ -157,6 +268,8 @@ export const api = {
   createSale: (body: {
     branch_id?: string;
     warehouse_id?: string;
+    session_id?: string | null;
+    terminal_id?: string | null;
     customer_id?: string | null;
     doc_type: 'SALE' | 'RETURN';
     original_invoice_id?: string | null;
@@ -237,3 +350,4 @@ export const api = {
 
   exportBackup: () => request<Record<string, unknown>>('/api/v1/backup/export'),
 };
+

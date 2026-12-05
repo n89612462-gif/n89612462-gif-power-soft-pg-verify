@@ -20,11 +20,13 @@ import {
   Download,
   Menu,
   X,
+  RotateCcw,
 } from 'lucide-react';
 
 export type NavTab =
   | 'dashboard'
   | 'pos'
+  | 'returns'
   | 'inventory'
   | 'sales_purchases'
   | 'parties_expenses'
@@ -74,6 +76,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   }> = [
     { id: 'dashboard', label: copy.nav.dashboard, shortLabel: lang === 'ar' ? 'الرئيسية' : 'Home', icon: LayoutDashboard },
     { id: 'pos', label: copy.nav.pos, shortLabel: lang === 'ar' ? 'الكاشير' : 'POS', icon: ShoppingCart },
+    { id: 'returns', label: copy.nav.returns, shortLabel: lang === 'ar' ? 'المرتجع' : 'Returns', icon: RotateCcw },
     { id: 'inventory', label: copy.nav.inventory, shortLabel: lang === 'ar' ? 'المخزون' : 'Stock', icon: Package },
     { id: 'sales_purchases', label: copy.nav.sales_purchases, shortLabel: lang === 'ar' ? 'الفواتير' : 'Invoices', icon: ReceiptText },
     { id: 'parties_expenses', label: copy.nav.parties_expenses, shortLabel: lang === 'ar' ? 'الأطراف' : 'Parties', icon: Users },
@@ -81,8 +84,8 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
     { id: 'settings', label: copy.nav.settings, shortLabel: lang === 'ar' ? 'الإعدادات' : 'Settings', icon: Settings },
   ];
 
-  const mobilePrimary: NavTab[] = ['dashboard', 'pos', 'inventory', 'accounting'];
-  const mobileDrawerIds: NavTab[] = ['sales_purchases', 'parties_expenses', 'settings'];
+  const mobilePrimary: NavTab[] = ['dashboard', 'pos', 'returns', 'accounting'];
+  const mobileDrawerIds: NavTab[] = ['inventory', 'sales_purchases', 'parties_expenses', 'settings'];
 
   return (
     <div
@@ -114,6 +117,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
+            const isReturnsNav = item.id === 'returns';
             return (
               <button
                 key={item.id}
@@ -121,12 +125,20 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 onClick={() => onSelectTab(item.id)}
                 data-nav-id={item.id}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  active
-                    ? 'bg-teal-50 text-teal-800 font-semibold'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  isReturnsNav
+                    ? active
+                      ? 'bg-rose-700 text-white font-semibold'
+                      : 'bg-rose-50/70 text-rose-800 hover:bg-rose-100 border border-rose-200/70'
+                    : active
+                      ? 'bg-teal-50 text-teal-800 font-semibold'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-teal-700' : 'text-slate-400'}`} />
+                <Icon
+                  className={`w-4 h-4 shrink-0 ${
+                    isReturnsNav ? (active ? 'text-white' : 'text-rose-700') : active ? 'text-teal-700' : 'text-slate-400'
+                  }`}
+                />
                 <span className="truncate">{item.label}</span>
               </button>
             );
@@ -301,6 +313,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
           .map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
+            const isReturnsNav = item.id === 'returns';
             return (
               <button
                 key={item.id}
@@ -310,7 +323,13 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                   setMobileMoreOpen(false);
                 }}
                 className={`flex flex-col items-center justify-center min-h-[44px] gap-1 text-[11px] font-medium whitespace-nowrap ${
-                  active ? 'text-teal-700 font-semibold' : 'text-slate-500'
+                  isReturnsNav
+                    ? active
+                      ? 'text-rose-700 font-bold bg-rose-50/70'
+                      : 'text-rose-700 font-semibold'
+                    : active
+                      ? 'text-teal-700 font-semibold'
+                      : 'text-slate-500'
                 }`}
               >
                 <Icon className="w-5 h-5" />

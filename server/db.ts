@@ -40,6 +40,9 @@ export function initSchema(db: DatabaseSync): void {
       full_name TEXT NOT NULL,
       role TEXT NOT NULL CHECK (role IN ('OWNER','ACCOUNTANT','CASHIER','INVENTORY')),
       password_hash TEXT NOT NULL,
+      pin_hash TEXT,
+      can_void_invoice INTEGER NOT NULL DEFAULT 0,
+      can_edit_invoice INTEGER NOT NULL DEFAULT 0,
       preferred_lang TEXT NOT NULL DEFAULT 'ar' CHECK (preferred_lang IN ('ar','en')),
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
@@ -200,11 +203,48 @@ export function initSchema(db: DatabaseSync): void {
       CHECK (original_entry_id <> reversal_entry_id)
     );
 
+    CREATE TABLE IF NOT EXISTS cash_register_sessions (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id),
+      branch_id TEXT NOT NULL REFERENCES branches(id),
+      warehouse_id TEXT NOT NULL REFERENCES warehouses(id),
+      terminal_id TEXT NOT NULL DEFAULT 'POS-01',
+      terminal_name TEXT NOT NULL DEFAULT 'نقطة البيع الرئيسية / Main POS',
+      shift_access_code_hash TEXT,
+      cashier_id TEXT NOT NULL REFERENCES users(id),
+      cashier_name TEXT NOT NULL,
+      session_no TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING_HANDOVER' CHECK (status IN ('PENDING_HANDOVER','ACTIVE','CLOSED_PENDING_AUDIT','AUDITED_POSTED')),
+      allow_credit_sales INTEGER NOT NULL DEFAULT 1,
+      allow_invoice_edit_void INTEGER NOT NULL DEFAULT 0,
+      max_discount_pct TEXT NOT NULL DEFAULT '10.00',
+      opening_cash_base TEXT NOT NULL DEFAULT '0.00',
+      closing_cash_counted_base TEXT,
+      expected_cash_base TEXT NOT NULL DEFAULT '0.00',
+      cash_variance_base TEXT NOT NULL DEFAULT '0.00',
+      total_cash_sales_base TEXT NOT NULL DEFAULT '0.00',
+      total_credit_sales_base TEXT NOT NULL DEFAULT '0.00',
+      total_card_bank_sales_base TEXT NOT NULL DEFAULT '0.00',
+      total_returns_base TEXT NOT NULL DEFAULT '0.00',
+      invoice_count INTEGER NOT NULL DEFAULT 0,
+      notes TEXT NOT NULL DEFAULT '',
+      created_by TEXT,
+      opened_at TEXT NOT NULL,
+      closed_at TEXT,
+      reviewed_by TEXT,
+      reviewed_at TEXT,
+      UNIQUE (company_id, session_no)
+    );
+
     CREATE TABLE IF NOT EXISTS sales_invoices (
       id TEXT PRIMARY KEY,
       company_id TEXT NOT NULL REFERENCES companies(id),
       branch_id TEXT NOT NULL REFERENCES branches(id),
       warehouse_id TEXT NOT NULL REFERENCES warehouses(id),
+      session_id TEXT,
+      terminal_id TEXT,
+      cashier_id TEXT,
+      cashier_name TEXT,
       invoice_no TEXT NOT NULL,
       doc_type TEXT NOT NULL CHECK (doc_type IN ('SALE','RETURN')),
       original_invoice_id TEXT REFERENCES sales_invoices(id),
@@ -223,6 +263,12 @@ export function initSchema(db: DatabaseSync): void {
       journal_entry_id TEXT NOT NULL REFERENCES journal_entries(id),
       offline_ref TEXT,
       idempotency_key TEXT NOT NULL,
+      voided_at TEXT,
+      voided_by TEXT,
+      void_reason TEXT,
+      last_edited_at TEXT,
+      last_edited_by TEXT,
+      edit_reason TEXT,
       created_at TEXT NOT NULL,
       UNIQUE (company_id, invoice_no),
       UNIQUE (company_id, idempotency_key)
@@ -338,6 +384,10 @@ export function initSchema(db: DatabaseSync): void {
       entity_type TEXT NOT NULL,
       entity_id TEXT NOT NULL,
       summary TEXT NOT NULL,
+      session_id TEXT,
+      terminal_id TEXT,
+      cashier_id TEXT,
+      manager_override_by TEXT,
       hash_chain TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
@@ -403,4 +453,115 @@ export function initSchema(db: DatabaseSync): void {
       SELECT RAISE(ABORT, 'audit_logs cannot be deleted');
     END;
   `);
+
+  // Idempotent column migrations for existing persistent databases
+  ensureColumn(db, 'users', 'pin_hash', 'TEXT');
+  ensureColumn(db, 'users', 'can_void_invoice', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'users', 'can_edit_invoice', 'INTEGER NOT NULL DEFAULT 0');
+
+  ensureColumn(db, 'sales_invoices', 'session_id', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'terminal_id', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'cashier_id', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'cashier_name', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'voided_at', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'voided_by', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'void_reason', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'last_edited_at', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'last_edited_by', 'TEXT');
+  ensureColumn(db, 'sales_invoices', 'edit_reason', 'TEXT');
+
+  ensureColumn(db, 'audit_logs', 'session_id', 'TEXT');
+  ensureColumn(db, 'audit_logs', 'terminal_id', 'TEXT');
+  ensureColumn(db, 'audit_logs', 'cashier_id', 'TEXT');
+  ensureColumn(db, 'audit_logs', 'manager_override_by', 'TEXT');
+
+  // Migrate legacy cash_register_sessions (OPEN/CLOSED/REVIEWED) to 4-state multi-terminal schema
+  migrateCashSessionsTableIfLegacy(db);
+}
+
+function migrateCashSessionsTableIfLegacy(db: DatabaseSync): void {
+  const tableRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cash_register_sessions'")
+    .get() as { sql: string } | undefined;
+  if (!tableRow || tableRow.sql.includes('CLOSED_PENDING_AUDIT')) {
+    return;
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`
+      CREATE TABLE cash_register_sessions_v2 (
+        id TEXT PRIMARY KEY,
+        company_id TEXT NOT NULL REFERENCES companies(id),
+        branch_id TEXT NOT NULL REFERENCES branches(id),
+        warehouse_id TEXT NOT NULL REFERENCES warehouses(id),
+        terminal_id TEXT NOT NULL DEFAULT 'POS-01',
+        terminal_name TEXT NOT NULL DEFAULT 'نقطة البيع الرئيسية / Main POS',
+        shift_access_code_hash TEXT,
+        cashier_id TEXT NOT NULL REFERENCES users(id),
+        cashier_name TEXT NOT NULL,
+        session_no TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING_HANDOVER' CHECK (status IN ('PENDING_HANDOVER','ACTIVE','CLOSED_PENDING_AUDIT','AUDITED_POSTED')),
+        allow_credit_sales INTEGER NOT NULL DEFAULT 1,
+        allow_invoice_edit_void INTEGER NOT NULL DEFAULT 0,
+        max_discount_pct TEXT NOT NULL DEFAULT '10.00',
+        opening_cash_base TEXT NOT NULL DEFAULT '0.00',
+        closing_cash_counted_base TEXT,
+        expected_cash_base TEXT NOT NULL DEFAULT '0.00',
+        cash_variance_base TEXT NOT NULL DEFAULT '0.00',
+        total_cash_sales_base TEXT NOT NULL DEFAULT '0.00',
+        total_credit_sales_base TEXT NOT NULL DEFAULT '0.00',
+        total_card_bank_sales_base TEXT NOT NULL DEFAULT '0.00',
+        total_returns_base TEXT NOT NULL DEFAULT '0.00',
+        invoice_count INTEGER NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT '',
+        created_by TEXT,
+        opened_at TEXT NOT NULL,
+        closed_at TEXT,
+        reviewed_by TEXT,
+        reviewed_at TEXT,
+        UNIQUE (company_id, session_no)
+      );
+
+      INSERT INTO cash_register_sessions_v2 (
+        id, company_id, branch_id, warehouse_id, terminal_id, terminal_name, shift_access_code_hash,
+        cashier_id, cashier_name, session_no, status, allow_credit_sales, allow_invoice_edit_void, max_discount_pct,
+        opening_cash_base, closing_cash_counted_base, expected_cash_base, cash_variance_base,
+        total_cash_sales_base, total_credit_sales_base, total_card_bank_sales_base, total_returns_base,
+        invoice_count, notes, created_by, opened_at, closed_at, reviewed_by, reviewed_at
+      )
+      SELECT
+        id, company_id, branch_id, warehouse_id, 'POS-01', 'نقطة البيع الرئيسية / Main POS', NULL,
+        cashier_id, cashier_name, session_no,
+        CASE status
+          WHEN 'OPEN' THEN 'ACTIVE'
+          WHEN 'CLOSED' THEN 'CLOSED_PENDING_AUDIT'
+          WHEN 'REVIEWED' THEN 'AUDITED_POSTED'
+          ELSE 'ACTIVE'
+        END,
+        1, 0, '10.00',
+        opening_cash_base, closing_cash_counted_base, expected_cash_base, cash_variance_base,
+        total_cash_sales_base, total_credit_sales_base, total_card_bank_sales_base, total_returns_base,
+        invoice_count, notes, NULL, opened_at, closed_at, reviewed_by, reviewed_at
+      FROM cash_register_sessions;
+
+      DROP TABLE cash_register_sessions;
+      ALTER TABLE cash_register_sessions_v2 RENAME TO cash_register_sessions;
+    `);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 }

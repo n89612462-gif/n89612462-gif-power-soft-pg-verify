@@ -254,3 +254,262 @@ export function encodeZatcaTlv(params: {
   }
   return btoa(binary);
 }
+
+export interface ReturnLineAllowance {
+  originalQty: string;
+  returnedQty: string;
+  remainingQty: string;
+}
+
+/**
+ * Computes original, already-returned, and remaining returnable quantities per product_id
+ * using exact Decimal arithmetic to prevent duplicate or excess returns.
+ */
+export function calculateRemainingReturnQuantities(
+  originalLines: Array<{ product_id: string; qty: string }>,
+  priorReturnLines: Array<{ product_id: string; qty: string }>
+): Record<string, ReturnLineAllowance> {
+  const origTotals = new Map<string, Decimal>();
+  for (const line of originalLines) {
+    const prev = origTotals.get(line.product_id) ?? d(0);
+    origTotals.set(line.product_id, prev.add(d(line.qty || '0')));
+  }
+
+  const retTotals = new Map<string, Decimal>();
+  for (const line of priorReturnLines) {
+    const prev = retTotals.get(line.product_id) ?? d(0);
+    retTotals.set(line.product_id, prev.add(d(line.qty || '0')));
+  }
+
+  const result: Record<string, ReturnLineAllowance> = {};
+  for (const [productId, origDec] of origTotals.entries()) {
+    const retDec = retTotals.get(productId) ?? d(0);
+    const remDec = origDec.sub(retDec);
+    result[productId] = {
+      originalQty: roundQty(origDec),
+      returnedQty: roundQty(retDec),
+      remainingQty: roundQty(remDec.gt(0) ? remDec : d(0)),
+    };
+  }
+  return result;
+}
+
+/**
+ * Validates requested return lines against remaining returnable quantities.
+ * Aggregates duplicate product_id rows before comparing so split lines cannot bypass limits.
+ */
+export function validateReturnQuantities(
+  requestedLines: Array<{ product_id: string; qty: string }>,
+  allowanceByProduct: Record<string, ReturnLineAllowance>
+): void {
+  if (!requestedLines || requestedLines.length === 0) {
+    throw new Error('Return document must contain at least one line');
+  }
+
+  const requestedTotals = new Map<string, Decimal>();
+  for (const line of requestedLines) {
+    const qty = d(line.qty || '0');
+    if (qty.lte(0)) {
+      throw new Error('Return quantity must be greater than zero');
+    }
+    const prev = requestedTotals.get(line.product_id) ?? d(0);
+    requestedTotals.set(line.product_id, prev.add(qty));
+  }
+
+  for (const [productId, reqQty] of requestedTotals.entries()) {
+    const allowance = allowanceByProduct[productId];
+    if (!allowance) {
+      throw new Error(`Product ${productId} has no eligible sold/purchased quantity to return`);
+    }
+    const remaining = d(allowance.remainingQty);
+    if (reqQty.gt(remaining)) {
+      throw new Error(
+        `Return quantity (${roundQty(reqQty)}) exceeds remaining returnable quantity (${roundQty(remaining)}) for product ${productId}`
+      );
+    }
+  }
+}
+
+/**
+ * Normalizes a scanned barcode and populates product form barcode/SKU safely
+ * without overwriting an existing SKU already entered by the user.
+ */
+export function resolveScannedProductFields(
+  rawCode: string,
+  currentSku: string
+): { barcode: string; sku: string; autoFilledSku: boolean } {
+  const normalized = normalizeBarcodeInput(rawCode);
+  const trimmedSku = currentSku.trim();
+  if (!normalized) {
+    return {
+      barcode: '',
+      sku: currentSku,
+      autoFilledSku: false,
+    };
+  }
+  return {
+    barcode: normalized,
+    sku: trimmedSku ? currentSku : normalized,
+    autoFilledSku: !trimmedSku,
+  };
+}
+
+export interface ShiftInvoiceMetricInput {
+  doc_type: 'SALE' | 'RETURN';
+  status: 'POSTED' | 'VOIDED';
+  payment_method: 'CASH' | 'CARD' | 'CREDIT' | 'BANK';
+  total_base: string;
+  paid_tx: string;
+  exchange_rate: string;
+}
+
+export interface ShiftSummaryResult {
+  openingCashBase: string;
+  totalCashSalesBase: string;
+  totalCreditSalesBase: string;
+  totalCardBankSalesBase: string;
+  totalReturnsBase: string;
+  expectedCashBase: string;
+  cashVarianceBase: string;
+  invoiceCount: number;
+}
+
+/**
+ * Pure Decimal.js calculator for POS cash drawer reconciliation and shift closing summaries.
+ * Voided invoices are excluded from net shift totals because their ledger & cash impact is reversed.
+ */
+export function calculateShiftSummary(params: {
+  openingCashBase: string;
+  closingCashCountedBase?: string | null;
+  invoices: ShiftInvoiceMetricInput[];
+}): ShiftSummaryResult {
+  const opening = d(params.openingCashBase || '0').toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  let cashDrawer = opening;
+  let totalCashSales = d(0);
+  let totalCreditSales = d(0);
+  let totalCardBankSales = d(0);
+  let totalReturns = d(0);
+  let activeCount = 0;
+
+  for (const inv of params.invoices) {
+    if (inv.status === 'VOIDED') continue;
+    activeCount += 1;
+    const totalBase = d(inv.total_base || '0').toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const paidBaseRaw = d(inv.paid_tx || '0').mul(d(inv.exchange_rate || '1')).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const paidBase = paidBaseRaw.gt(totalBase) ? totalBase : paidBaseRaw;
+    const unpaidBase = totalBase.sub(paidBase);
+
+    if (inv.doc_type === 'SALE') {
+      if (inv.payment_method === 'CARD' || inv.payment_method === 'BANK') {
+        totalCardBankSales = totalCardBankSales.add(paidBase);
+      } else {
+        // CASH or partial down-payment on CREDIT hits physical cash drawer
+        totalCashSales = totalCashSales.add(paidBase);
+        cashDrawer = cashDrawer.add(paidBase);
+      }
+      if (unpaidBase.gt(0)) {
+        totalCreditSales = totalCreditSales.add(unpaidBase);
+      }
+    } else {
+      // RETURN
+      totalReturns = totalReturns.add(totalBase);
+      if ((inv.payment_method === 'CASH' || inv.payment_method === 'CREDIT') && paidBase.gt(0)) {
+        cashDrawer = cashDrawer.sub(paidBase);
+      }
+    }
+  }
+
+  const counted =
+    params.closingCashCountedBase !== undefined && params.closingCashCountedBase !== null && params.closingCashCountedBase !== ''
+      ? d(params.closingCashCountedBase).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+      : null;
+  const variance = counted ? counted.sub(cashDrawer) : d(0);
+
+  return {
+    openingCashBase: opening.toFixed(2),
+    totalCashSalesBase: totalCashSales.toFixed(2),
+    totalCreditSalesBase: totalCreditSales.toFixed(2),
+    totalCardBankSalesBase: totalCardBankSales.toFixed(2),
+    totalReturnsBase: totalReturns.toFixed(2),
+    expectedCashBase: cashDrawer.toFixed(2),
+    cashVarianceBase: variance.toFixed(2),
+    invoiceCount: activeCount,
+  };
+}
+
+/**
+ * Pure checkout validation enforcing active shift binding, shift credit permission,
+ * max line discount % allowance, and blocking anonymous credit invoices.
+ */
+export function validatePosCheckoutGuards(params: {
+  enforceOpenShift: boolean;
+  hasOpenShift: boolean;
+  docType: 'SALE' | 'RETURN';
+  lineCount: number;
+  paymentMethod: 'CASH' | 'CARD' | 'CREDIT' | 'BANK';
+  totalTx: string;
+  paidTx: string;
+  customerId: string | null | undefined;
+  allowCreditSales?: boolean;
+  maxDiscountPct?: string | number;
+  lines?: Array<{ qty: string; unit_price: string; discount_amount?: string }>;
+}): void {
+  if (params.lineCount <= 0) {
+    throw new Error('Invoice must contain at least one line');
+  }
+  if (params.enforceOpenShift && !params.hasOpenShift) {
+    throw new Error('An active cashier shift session is required before POS checkout');
+  }
+  if (params.allowCreditSales === false && params.paymentMethod === 'CREDIT') {
+    throw new Error('Credit sales are disabled for this shift');
+  }
+  if (params.maxDiscountPct !== undefined && params.lines) {
+    const maxPct = d(params.maxDiscountPct || '0');
+    for (const line of params.lines) {
+      const grossLine = d(line.qty || '0').mul(d(line.unit_price || '0'));
+      const disc = d(line.discount_amount || '0');
+      if (disc.gt(0)) {
+        if (grossLine.lte(0)) {
+          throw new Error('Discount cannot exceed line amount');
+        }
+        const pct = disc.div(grossLine).mul(100);
+        if (pct.gt(maxPct.add(d('0.0001')))) {
+          throw new Error(`Discount (${pct.toFixed(2)}%) exceeds shift max discount limit (${maxPct.toFixed(2)}%)`);
+        }
+      }
+    }
+  }
+  const hasCustomer = Boolean(params.customerId && params.customerId.trim());
+  const isUnpaid = d(params.paidTx || '0').lt(d(params.totalTx || '0'));
+  if ((params.paymentMethod === 'CREDIT' || (params.docType === 'SALE' && isUnpaid)) && !hasCustomer) {
+    throw new Error('Customer selection is strictly required for credit / unpaid invoices');
+  }
+}
+
+/**
+ * Validates whether a user can execute a post-checkout void or modification.
+ */
+export function validatePostCheckoutAuthorization(params: {
+  actorRole: 'OWNER' | 'ACCOUNTANT' | 'CASHIER' | 'INVENTORY';
+  hasExplicitPermission: boolean;
+  shiftAllowsEditVoid?: boolean;
+  managerOverrideVerified: boolean;
+  reason: string;
+}): void {
+  if (!params.reason || params.reason.trim().length < 3) {
+    throw new Error('A clear mandatory reason (at least 3 characters) is required for post-checkout changes');
+  }
+  if (params.actorRole === 'OWNER' || params.actorRole === 'ACCOUNTANT') {
+    return;
+  }
+  if (params.managerOverrideVerified) {
+    return;
+  }
+  const shiftOk = params.shiftAllowsEditVoid === undefined ? true : params.shiftAllowsEditVoid;
+  if (params.hasExplicitPermission && shiftOk) {
+    return;
+  }
+  throw new Error('Permission denied: cashier requires shift permission or Manager PIN override');
+}
+
+
